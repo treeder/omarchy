@@ -1,0 +1,54 @@
+#!/bin/bash
+
+# Mark suspend/resume around an armed Omarchy smart battery RTC wake timer so
+# omarchy-battery-smart-wake can distinguish an automated overnight wake (where
+# a closed laptop may safely return to sleep after lifting the 80% EC cap) from
+# a wake while already in use.
+
+set -u
+
+action="${1:-}"
+run_dir="${OMARCHY_SMART_WAKE_RUN_DIR:-/run/omarchy}"
+epoch_file="$run_dir/battery-smart-wake.epoch"
+sleeping_file="$run_dir/battery-smart-sleeping"
+woke_file="$run_dir/battery-smart-woke-from-sleep"
+
+now_epoch() {
+  if [[ -n ${OMARCHY_SMART_NOW:-} && ${OMARCHY_SMART_NOW} =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$OMARCHY_SMART_NOW"
+  else
+    date +%s
+  fi
+}
+
+atomic_write() {
+  local target=$1 content=$2 dir tmp
+  dir=$(dirname -- "$target")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.tmp.XXXXXX") || return 1
+  printf '%s\n' "$content" >"$tmp"
+  chmod 0644 "$tmp"
+  mv -fT "$tmp" "$target"
+}
+
+case "$action" in
+  pre)
+    if [[ -r $epoch_file ]]; then
+      atomic_write "$sleeping_file" "$(now_epoch)" || true
+    else
+      rm -f "$sleeping_file"
+    fi
+    ;;
+  post)
+    if [[ -r $sleeping_file && -r $epoch_file ]]; then
+      now=$(now_epoch)
+      armed=$(<"$epoch_file")
+      if [[ $armed =~ ^[0-9]+$ ]] && (( now >= armed - 30 && now <= armed + 120 )); then
+        atomic_write "$woke_file" "$now" || true
+      fi
+    fi
+    rm -f "$sleeping_file"
+    ;;
+esac
+
+exit 0

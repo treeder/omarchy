@@ -69,8 +69,6 @@ assertEqual(
 
 assertEqual(power.chargeLimitFraction({ limit_mode: 'threshold', limit_end: '80' }), 0.8, 'power computes numeric charge limit fraction for the bar tick')
 assertEqual(power.chargeLimitFraction({ limit_mode: 'firmware', limit_end: '80' }), 0, 'power omits bar tick for firmware-only conservation mode')
-assertEqual(power.chargeLimitLabel({ limit_mode: 'threshold', limit_end: '80' }), 'Charge to only 80%', 'power formats charge limit label with cap percentage')
-assertEqual(power.chargeLimitLabel({ limit_mode: 'firmware' }), 'Charge limit', 'power omits percentage on firmware-only charge limit label')
 
 assertEqual(
   power.formatSleepShort({ sleep_duration: '8h 12m', sleep_drain_pct_hr: '0.4%/h', sleep_drain_w: '0.3W', sleep_mode: 's2idle', sleep_s0ix: '97%' }),
@@ -93,35 +91,50 @@ assert(!power.isLowS0ix({ sleep_mode: 's2idle', sleep_s0ix: '97%' }), 'power doe
 assert(!power.isLowS0ix({ sleep_mode: 'deep', sleep_s0ix: '0%' }), 'power ignores S0ix outside s2idle')
 
 assertDeepEqual(
-  power.moveFocus('profile', 1, 0, -1, true, false, 3),
-  { focusRow: 'limit', profileIndex: 1 },
-  'power moves keyboard focus up from profile row to charge limit toggle'
+  power.moveFocus('profile', 1, 0, -1, true, false, 3, 2, 3),
+  { focusRow: 'limit', limitIndex: 2, profileIndex: 1 },
+  'power moves keyboard focus up from profile row to charge limit selector'
 )
 assertDeepEqual(
-  power.moveFocus('profile', 1, 0, -1, true, true, 3),
-  { focusRow: 'topup', profileIndex: 1 },
+  power.moveFocus('profile', 1, 0, -1, true, true, 3, 1, 3),
+  { focusRow: 'topup', limitIndex: 1, profileIndex: 1 },
   'power moves keyboard focus up from profile row to top-up button when visible'
 )
 assertDeepEqual(
-  power.moveFocus('topup', 1, 0, -1, true, true, 3),
-  { focusRow: 'limit', profileIndex: 1 },
-  'power moves keyboard focus up from top-up button to charge limit toggle'
+  power.moveFocus('topup', 1, 0, -1, true, true, 3, 1, 3),
+  { focusRow: 'limit', limitIndex: 1, profileIndex: 1 },
+  'power moves keyboard focus up from top-up button to charge limit selector'
 )
 assertDeepEqual(
-  power.moveFocus('limit', 1, 0, 1, true, true, 3),
-  { focusRow: 'topup', profileIndex: 1 },
-  'power moves keyboard focus down from charge limit toggle to top-up button'
+  power.moveFocus('limit', 1, 0, 1, true, true, 3, 1, 3),
+  { focusRow: 'topup', limitIndex: 1, profileIndex: 1 },
+  'power moves keyboard focus down from charge limit selector to top-up button'
 )
 assertDeepEqual(
-  power.moveFocus('limit', 1, 1, 0, true, false, 3),
-  { focusRow: 'limit', profileIndex: 1 },
-  'power leaves profile index untouched on sideways key while on charge limit toggle'
+  power.moveFocus('limit', 1, 1, 0, true, false, 3, 0, 3),
+  { focusRow: 'limit', limitIndex: 1, profileIndex: 1 },
+  'power moves horizontally across the 3-way charge limit selector without changing profile index'
 )
 assertDeepEqual(
-  power.moveFocus('profile', 0, 0, 1, false, false, 3),
-  { focusRow: 'profile', profileIndex: 1 },
+  power.moveFocus('profile', 0, 0, 1, false, false, 3, 0, 3),
+  { focusRow: 'profile', limitIndex: 0, profileIndex: 1 },
   'power keeps profile-row vertical movement when charge limit is unsupported'
 )
+
+assert(!power.chargeThresholdActive({ isPresent: true, percentage: 0.8, state: states.Charging, changeRate: 0, timeToFull: 0 }, false, states, true, 'smart-topup'), 'power does not flag stalled charging as threshold during a smart top-up')
+assert(power.chargeThresholdActive({ isPresent: true, percentage: 0.8, state: states.Charging, changeRate: 0, timeToFull: 0 }, false, states, true, 'smart'), 'power flags stalled charging as threshold when smart limit is holding')
+assertEqual(power.chargeLimitModeFromState('smart', {}), 'smart', 'power maps smart state to smart mode')
+assertEqual(power.chargeLimitModeFromState('smart-topup', {}), 'smart', 'power maps smart-topup state to smart mode')
+assertEqual(power.chargeLimitModeFromState('once', { limit_mode_pref: 'smart' }), 'smart', 'power preserves smart selection during manual top-up-once')
+assertEqual(power.chargeLimitModeLabel('on', { limit_mode: 'threshold', limit_end: '80' }), '80%', 'power labels numeric cap mode with percentage')
+assertEqual(power.chargeLimitModeLabel('on', { limit_mode: 'firmware' }), 'Limit', 'power labels firmware-only cap mode as Limit')
+assertEqual(power.chargeLimitModeLabel('smart', {}), 'Smart', 'power labels smart mode')
+assertEqual(power.smartStatusText({ smart_status: 'scheduled', smart_source: 'learned', smart_target_time: '08:00' }), '100% by 08:00', 'power formats learned smart schedule')
+assertEqual(power.smartStatusText({ smart_status: 'scheduled', smart_source: 'manual', smart_target_time: '08:00' }), '100% by 08:00 · Manual', 'power formats manual smart schedule')
+assertEqual(power.smartStatusText({ smart_status: 'topping_up', smart_target_time: '08:00' }), 'Charging to 100% for 08:00', 'power formats active smart top-up')
+assertEqual(power.smartStatusText({ smart_status: 'learning', smart_samples: '2', smart_required: '4' }), 'Learning routine · 2/4 days', 'power formats smart learning progress')
+assertEqual(power.smartStatusText({ smart_status: 'docked', limit_mode: 'threshold', limit_end: '80' }), 'Holding at 80% · no unplug expected', 'power formats docked smart holding message')
+
 const hour = 3600
 const now = 500 * hour + 120
 const chart = power.usageChart({
@@ -136,5 +149,4 @@ assertDeepEqual(chart.columns.slice(21).map(c => [c.level, c.measured]), [[70, f
 assertEqual(chart.screen, 1920, 'power totals screen-on time within the window')
 assertEqual(chart.columns[23].change, 10, 'power reports the change against the hour before')
 assertEqual(power.usageChart({ [499 * hour]: { level: 60, used: 5 }, [500 * hour]: { level: 60, used: 15 }, [470 * hour]: { used: 9 } }, now).used, 20, 'power totals the battery used within the window')
-
 JS

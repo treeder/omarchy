@@ -1,0 +1,186 @@
+#!/bin/bash -p
+
+# omarchy:summary=Schedule or trigger RTC wake for overnight smart battery charging
+# omarchy:args=<arm <epoch>|clear|trigger>
+# omarchy:hidden=true
+
+# Security boundary: this helper is invoked via passwordless sudoers to arm or
+# clear a WakeSystem=yes system timer. Starting Bash with -p suppresses
+# BASH_ENV and exported-function startup injection before the first command.
+if [[ $- != *p* ]]; then
+  echo "Refusing an unsafe Bash startup." >&2
+  exit 126
+fi
+
+if [[ -r /proc/self/stat && -x /usr/bin/readlink && -x /usr/bin/bash ]]; then
+  security_entrypoint=$(/usr/bin/readlink -e -- "${BASH_SOURCE[0]}") || exit 126
+  source "${security_entrypoint%/*}/omarchy-security-functions" || exit 126
+  omarchy_security_require_privileged_bash_startup || exit 126
+  set -euo pipefail
+  omarchy_security_sanitize_bash_environment "$0" "$@"
+else
+  set -euo pipefail
+fi
+
+# As root, pin PATH to trusted system directories and ignore test fixture paths.
+if (( EUID == 0 )); then
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin
+  run_dir="/run/omarchy"
+  power_supply_path="/sys/class/power_supply"
+  lid_glob="/proc/acpi/button/lid/*/state"
+  now_override=""
+  resuspend_delay=5
+else
+  run_dir="${OMARCHY_SMART_WAKE_RUN_DIR:-/run/omarchy}"
+  power_supply_path="${OMARCHY_POWER_SUPPLY_PATH:-/sys/class/power_supply}"
+  lid_glob="${OMARCHY_SMART_WAKE_LID_STATE:-/proc/acpi/button/lid/*/state}"
+  now_override="${OMARCHY_SMART_NOW:-}"
+  resuspend_delay="${OMARCHY_SMART_WAKE_RESUSPEND_DELAY:-5}"
+fi
+
+epoch_file="$run_dir/battery-smart-wake.epoch"
+triggered_file="$run_dir/battery-smart-triggered"
+woke_file="$run_dir/battery-smart-woke-from-sleep"
+unit_name="omarchy-battery-smart-wake"
+
+now_epoch() {
+  if [[ -n $now_override && $now_override =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$now_override"
+  else
+    date +%s
+  fi
+}
+
+usage() {
+  echo "Usage: omarchy-battery-smart-wake <arm <epoch>|clear|trigger>" >&2
+  exit 2
+}
+
+atomic_write_root() {
+  local target=$1 content=$2 dir tmp
+  dir=$(dirname -- "$target")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.tmp.XXXXXX")
+  printf '%s\n' "$content" >"$tmp"
+  chmod 0644 "$tmp"
+  mv -fT "$tmp" "$target"
+}
+
+ac_is_online() {
+  local supply online
+  for supply in "$power_supply_path"/*; do
+    [[ -r $supply/type && $(<"$supply/type") == "Mains" && -r $supply/online ]] || continue
+    online=$(<"$supply/online")
+    if [[ $online == "1" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+lid_is_closed() {
+  local lid_file state
+  for lid_file in $lid_glob; do
+    [[ -r $lid_file ]] || continue
+    state=$(<"$lid_file")
+    if [[ ${state,,} == *"closed"* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+upower_prop() {
+  local path=$1 prop=$2 raw
+  raw=$(busctl get-property org.freedesktop.UPower "$path" org.freedesktop.UPower.Device "$prop" 2>/dev/null) || return 1
+  raw=${raw#* }
+  raw=${raw#\"}
+  raw=${raw%\"}
+  printf '%s\n' "$raw"
+}
+
+lift_charge_thresholds() {
+  local path
+  local -a battery_paths=()
+  mapfile -t battery_paths < <(
+    busctl --no-pager tree --list org.freedesktop.UPower 2>/dev/null | grep '/org/freedesktop/UPower/devices/battery_' || true
+  )
+
+  for path in "${battery_paths[@]}"; do
+    [[ -n $path ]] || continue
+    [[ $(upower_prop "$path" PowerSupply || true) == "true" ]] || continue
+    [[ $(upower_prop "$path" ChargeThresholdSupported || true) == "true" ]] || continue
+    busctl call org.freedesktop.UPower "$path" org.freedesktop.UPower.Device EnableChargeThreshold b false >/dev/null || true
+  done
+}
+
+action="${1:-}"
+case "$action" in
+  arm)
+    (( $# == 2 )) || usage
+    target_epoch=$2
+    if [[ ! $target_epoch =~ ^[0-9]{10,12}$ ]]; then
+      echo "omarchy-battery-smart-wake: invalid epoch '$target_epoch'" >&2
+      exit 2
+    fi
+
+    now=$(now_epoch)
+    if (( target_epoch < now + 60 || target_epoch > now + 86400 )); then
+      echo "omarchy-battery-smart-wake: epoch must be between 60s and 24h in the future" >&2
+      exit 2
+    fi
+
+    atomic_write_root "$epoch_file" "$target_epoch"
+    rm -f "$triggered_file" "$woke_file"
+
+    systemd-run --system \
+      --unit="$unit_name" \
+      --description="Omarchy smart battery charge wake" \
+      --on-calendar="@${target_epoch}" \
+      --timer-property=WakeSystem=yes \
+      --timer-property=AccuracySec=1min \
+      --timer-property=Persistent=false \
+      --replace --quiet \
+      /usr/bin/omarchy-battery-smart-wake trigger
+    ;;
+  clear)
+    (( $# == 1 )) || usage
+    systemctl stop "${unit_name}.timer" >/dev/null 2>&1 || true
+    systemctl reset-failed "${unit_name}.timer" "${unit_name}.service" >/dev/null 2>&1 || true
+    rm -f "$epoch_file" "$triggered_file" "$woke_file"
+    ;;
+  trigger)
+    (( $# == 1 )) || usage
+    now=$(now_epoch)
+
+    if ! ac_is_online; then
+      rm -f "$epoch_file" "$woke_file"
+      exit 0
+    fi
+
+    lift_charge_thresholds
+    atomic_write_root "$triggered_file" "$now"
+    rm -f "$epoch_file"
+
+    # If the laptop woke purely from suspend for this RTC timer while the lid
+    # is closed, give the embedded controller a few seconds to latch the
+    # threshold lift and return to sleep (without ignoring user inhibitors).
+    if [[ -r $woke_file ]]; then
+      woke_epoch=$(<"$woke_file")
+      rm -f "$woke_file"
+      if [[ $woke_epoch =~ ^[0-9]+$ ]] && (( now >= woke_epoch && now - woke_epoch <= 90 )); then
+        if lid_is_closed; then
+          if (( resuspend_delay > 0 )); then
+            sleep "$resuspend_delay"
+          fi
+          if ac_is_online && lid_is_closed; then
+            systemctl suspend >/dev/null 2>&1 || true
+          fi
+        fi
+      fi
+    fi
+    ;;
+  *)
+    usage
+    ;;
+esac

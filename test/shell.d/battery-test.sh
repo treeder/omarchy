@@ -97,6 +97,40 @@ assert(
   !battery.shouldRearmChargeLimit(false, { isPresent: true, percentage: 1.0, state: fullyCharged }, false, false, fullyCharged),
   'battery does not re-arm charge limit when one-time top-up is not active'
 )
+
+assertDeepEqual(
+  battery.parseTopUpState('1795760000\n'),
+  { active: true, startedAt: 1795760000, reason: 'manual', windowId: '', targetEpoch: 0, startPct: -1 },
+  'battery parses legacy single-timestamp top-up-once state as manual'
+)
+assertDeepEqual(
+  battery.parseTopUpState('1796040000\tsmart\t2026-11-30T08:00\t1796043600\t80\n'),
+  { active: true, startedAt: 1796040000, reason: 'smart', windowId: '2026-11-30T08:00', targetEpoch: 1796043600, startPct: 80 },
+  'battery parses structured smart top-up state'
+)
+assert(
+  battery.shouldRearmChargeLimit(
+    { active: true, targetEpoch: 1796043600 },
+    { isPresent: true, percentage: 0.92, state: charging },
+    false,
+    false,
+    fullyCharged,
+    1796043600 + 7200
+  ),
+  'battery re-arms smart top-up if still docked 2 hours past target unplug time'
+)
+assert(
+  !battery.shouldRearmChargeLimit(
+    { active: true, targetEpoch: 1796043600 },
+    { isPresent: true, percentage: 0.92, state: charging },
+    false,
+    false,
+    fullyCharged,
+    1796043600 + 3600
+  ),
+  'battery keeps smart top-up active before the 2-hour overstay timeout'
+)
+
 // Usage history: hourly tallies of screen-on and plugged-in seconds.
 const H = 3600
 const at = (hour, seconds) => 1000 * H + hour * H + seconds
@@ -119,5 +153,4 @@ const aged = battery.recordUsage(usage, { at: at(30, 0), plugged: false, screenO
 assertDeepEqual(Object.keys(aged), [String(at(30, 0))], 'usage drops hours older than a day')
 assertEqual(battery.recordUsage(usage, { at: at(1, 30), plugged: false, screenOn: false, level: 79 }, { at: at(60, 0), plugged: false, screenOn: false, level: 20 }, 90)[at(60, 0)].used, 0, 'usage leaves out a drop that spans more than the day it keeps')
 assertDeepEqual(battery.parseUsage('not json'), {}, 'usage reads a broken file as empty')
-
 JS

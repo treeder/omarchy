@@ -1,0 +1,410 @@
+#!/bin/bash
+
+# omarchy:hidden=true
+# omarchy:summary=Internal prediction, config, and history helpers for omarchy-battery-smart
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  echo "omarchy-battery-smart-functions is an internal function library." >&2
+  exit 64
+fi
+
+now_epoch() {
+  if [[ -n ${OMARCHY_SMART_NOW:-} && ${OMARCHY_SMART_NOW} =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$OMARCHY_SMART_NOW"
+  else
+    date +%s
+  fi
+}
+
+atomic_write() {
+  local target=$1 dir tmp
+  dir=$(dirname -- "$target")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.tmp.XXXXXX")
+  cat >"$tmp"
+  mv -fT "$tmp" "$target"
+}
+
+read_mode() {
+  if [[ -r $mode_file ]]; then
+    local val
+    val=$(<"$mode_file")
+    printf '%s\n' "${val%%$'\n'*}"
+  else
+    printf 'off\n'
+  fi
+}
+
+read_ac_online() {
+  local supply online
+  for supply in "$power_supply_path"/*; do
+    [[ -r $supply/type && $(<"$supply/type") == "Mains" && -r $supply/online ]] || continue
+    online=$(<"$supply/online")
+    if [[ $online == "1" ]]; then
+      printf '1\n'
+      return 0
+    fi
+  done
+  printf '0\n'
+}
+
+read_battery_pct() {
+  local supply cap
+  for supply in "$power_supply_path"/*; do
+    [[ -r $supply/type && $(<"$supply/type") == "Battery" ]] || continue
+    if [[ -r $supply/present && $(<"$supply/present") == "0" ]]; then
+      continue
+    fi
+    if [[ -r $supply/scope && $(<"$supply/scope") == "Device" ]]; then
+      continue
+    fi
+    if [[ -r $supply/capacity ]]; then
+      cap=$(<"$supply/capacity")
+      if [[ $cap =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$cap"
+        return 0
+      fi
+    fi
+  done
+  printf '%s\n' "${OMARCHY_SMART_BATTERY_PCT:--1}"
+}
+
+read_lead_minutes() {
+  local base=$default_charge_minutes val lead
+  if [[ -r $charge_rate_file ]]; then
+    val=$(<"$charge_rate_file")
+    if [[ $val =~ ^[0-9]+$ ]]; then
+      base=$val
+    fi
+  fi
+  lead=$(( base + charge_buffer_minutes ))
+  if (( lead < min_lead_minutes )); then
+    lead=$min_lead_minutes
+  elif (( lead > max_lead_minutes )); then
+    lead=$max_lead_minutes
+  fi
+  printf '%s\n' "$lead"
+}
+
+dow_name() {
+  case "$1" in
+    0) printf 'sun\n' ;;
+    1) printf 'mon\n' ;;
+    2) printf 'tue\n' ;;
+    3) printf 'wed\n' ;;
+    4) printf 'thu\n' ;;
+    5) printf 'fri\n' ;;
+    6) printf 'sat\n' ;;
+    *) printf '\n' ;;
+  esac
+}
+
+normalize_target_key() {
+  local raw=${1,,}
+  case "$raw" in
+    default|daily|all) printf 'daily\n' ;;
+    weekday|weekdays) printf 'weekdays\n' ;;
+    weekend|weekends) printf 'weekends\n' ;;
+    mon|monday) printf 'mon\n' ;;
+    tue|tues|tuesday) printf 'tue\n' ;;
+    wed|wednesday) printf 'wed\n' ;;
+    thu|thur|thurs|thursday) printf 'thu\n' ;;
+    fri|friday) printf 'fri\n' ;;
+    sat|saturday) printf 'sat\n' ;;
+    sun|sunday) printf 'sun\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_hhmm() {
+  local val=$1 hh mm
+  if [[ ! $val =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
+    return 1
+  fi
+  hh=$(( 10#${BASH_REMATCH[1]} ))
+  mm=$(( 10#${BASH_REMATCH[2]} ))
+  if (( hh < 0 || hh > 23 || mm < 0 || mm > 59 )); then
+    return 1
+  fi
+  printf '%02d:%02d\n' "$hh" "$mm"
+}
+
+read_manual_override() {
+  local dow=$1
+  [[ -r $config_file ]] || return 1
+
+  local day_key group_key k v
+  day_key=$(dow_name "$dow")
+  if (( dow == 0 || dow == 6 )); then
+    group_key="weekends"
+  else
+    group_key="weekdays"
+  fi
+
+  local val_day="" val_group="" val_daily=""
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    line=${line//$'\r'/}
+    [[ $line == *"="* ]] || continue
+    k=${line%%=*}
+    v=${line#*=}
+    k=${k//[[:space:]]/}
+    v=${v//[[:space:]]/}
+    k=${k,,}
+    v=${v,,}
+    case "$k" in
+      "$day_key") val_day=$v ;;
+      "$group_key") val_group=$v ;;
+      daily|default) val_daily=$v ;;
+    esac
+  done <"$config_file"
+
+  local chosen=""
+  if [[ -n $val_day ]]; then
+    chosen=$val_day
+  elif [[ -n $val_group ]]; then
+    chosen=$val_group
+  elif [[ -n $val_daily ]]; then
+    chosen=$val_daily
+  else
+    return 1
+  fi
+
+  if [[ $chosen == "off" ]]; then
+    printf 'off\n'
+    return 0
+  fi
+
+  local norm
+  norm=$(validate_hhmm "$chosen") || return 1
+  printf '%s\n' "$norm"
+}
+
+rewrite_target_config() {
+  local key=$1 new_value=${2:-}
+  mkdir -p "$(dirname -- "$config_file")"
+  local tmp
+  tmp=$(mktemp "$(dirname -- "$config_file")/.tmp.XXXXXX")
+  {
+    if [[ -r $config_file ]]; then
+      awk -F'=' -v k="$key" '
+        {
+          line = $0
+          sub(/#.*/, "", line)
+          gsub(/[[:space:]]/, "", line)
+          split(line, parts, "=")
+          if (tolower(parts[1]) != k) print $0
+        }
+      ' "$config_file"
+    fi
+    if [[ -n $new_value ]]; then
+      printf '%s=%s\n' "$key" "$new_value"
+    fi
+  } >"$tmp"
+  mv -fT "$tmp" "$config_file"
+}
+
+# Predict target unplug time for a given local day-of-week using exponential
+# recency weighting, docked-ratio gating, and circular 180-minute clustering.
+predict_for_dow() {
+  local now=$1 target_dow=$2 manual=""
+
+  if manual=$(read_manual_override "$target_dow"); then
+    if [[ $manual == "off" ]]; then
+      printf 'status\tdocked\n'
+      printf 'source\tmanual\n'
+      printf 'samples\t0\n'
+      printf 'required\t%s\n' "$required_group_samples"
+      return 0
+    fi
+    local hh=$(( 10#${manual%%:*} ))
+    local mm=$(( 10#${manual##*:} ))
+    printf 'status\tscheduled\n'
+    printf 'source\tmanual\n'
+    printf 'target_min\t%s\n' "$(( hh * 60 + mm ))"
+    printf 'target_time\t%s\n' "$manual"
+    printf 'samples\t0\n'
+    printf 'required\t%s\n' "$required_group_samples"
+    return 0
+  fi
+
+  if [[ ! -r $history_file ]]; then
+    printf 'status\tlearning\n'
+    printf 'source\tlearned\n'
+    printf 'samples\t0\n'
+    printf 'required\t%s\n' "$required_group_samples"
+    return 0
+  fi
+
+  awk -F'\t' \
+    -v now="$now" \
+    -v target_dow="$target_dow" \
+    -v req_day="$required_day_samples" \
+    -v req_group="$required_group_samples" '
+    function is_weekend(d) { return (d == 0 || d == 6) }
+    function circ_dist(a, b, d) {
+      d = a - b
+      if (d < 0) d = -d
+      if (d > 720) d = 1440 - d
+      return d
+    }
+    function circ_signed(m, c, d) {
+      d = m - c
+      if (d > 720) d -= 1440
+      if (d < -720) d += 1440
+      return d
+    }
+    function evaluate_bucket(ev_type, ev_min, ev_w, n, days_count, req_count,
+                             w_unplug, w_stay, ratio, i, j, c, cw, best_w, best_c,
+                             k, m, off, tmp_off, tmp_w, cum, target, rounded, hh, mm) {
+      w_unplug = 0
+      w_stay = 0
+      unplug_n = 0
+      for (i = 1; i <= n; i++) {
+        if (ev_type[i] == "unplug") {
+          w_unplug += ev_w[i]
+          unplug_n++
+          u_min[unplug_n] = ev_min[i]
+          u_w[unplug_n] = ev_w[i]
+        } else if (ev_type[i] == "stay") {
+          w_stay += ev_w[i]
+        }
+      }
+
+      if (w_unplug + w_stay > 0) {
+        ratio = w_unplug / (w_unplug + w_stay)
+        if (ratio < 0.40 && (w_stay > 0) && (days_count >= req_count || w_stay >= 2.0)) {
+          printf "status\tdocked\nsource\tlearned\nsamples\t%d\nrequired\t%d\n", days_count, req_count
+          return 1
+        }
+      }
+
+      if (days_count < req_count || unplug_n < req_count) {
+        return 0
+      }
+
+      best_w = -1
+      best_c = 0
+      for (i = 1; i <= unplug_n; i++) {
+        c = u_min[i]
+        cw = 0
+        for (j = 1; j <= unplug_n; j++) {
+          if (circ_dist(u_min[j], c) <= 90) {
+            cw += u_w[j]
+          }
+        }
+        if (cw > best_w + 1e-9 || (cw >= best_w - 1e-9 && c < best_c)) {
+          best_w = cw
+          best_c = c
+        }
+      }
+
+      if (best_w / w_unplug < 0.60) {
+        printf "status\tirregular\nsource\tlearned\nsamples\t%d\nrequired\t%d\n", days_count, req_count
+        return 1
+      }
+
+      k = 0
+      for (i = 1; i <= unplug_n; i++) {
+        if (circ_dist(u_min[i], best_c) <= 90) {
+          k++
+          c_off[k] = circ_signed(u_min[i], best_c)
+          c_w[k] = u_w[i]
+        }
+      }
+
+      for (i = 2; i <= k; i++) {
+        tmp_off = c_off[i]
+        tmp_w = c_w[i]
+        j = i - 1
+        while (j >= 1 && c_off[j] > tmp_off) {
+          c_off[j + 1] = c_off[j]
+          c_w[j + 1] = c_w[j]
+          j--
+        }
+        c_off[j + 1] = tmp_off
+        c_w[j + 1] = tmp_w
+      }
+
+      cum = 0
+      off = c_off[1]
+      for (i = 1; i <= k; i++) {
+        cum += c_w[i]
+        if (cum >= 0.30 * best_w) {
+          off = c_off[i]
+          break
+        }
+      }
+
+      target = (best_c + off + 1440) % 1440
+      rounded = (int((target + 2.5) / 5) * 5) % 1440
+      hh = int(rounded / 60)
+      mm = rounded % 60
+      printf "status\tscheduled\nsource\tlearned\ntarget_min\t%d\ntarget_time\t%02d:%02d\nsamples\t%d\nrequired\t%d\n", rounded, hh, mm, days_count, req_count
+      return 1
+    }
+
+    /^#/ || NF < 5 { next }
+    {
+      ev = $1
+      epoch = $2 + 0
+      ldate = $3
+      dow = $4 + 0
+      mod = $5 + 0
+      if (ev != "unplug" && ev != "stay") next
+      age_days = (now - epoch) / 86400.0
+      if (age_days < -0.1 || age_days > 60.0) next
+      if (age_days < 0) age_days = 0
+      w = exp(-0.69314718056 * age_days / 14.0)
+
+      if (dow == target_dow && age_days <= 42.0) {
+        day_n++
+        day_type[day_n] = ev
+        day_min[day_n] = mod
+        day_w[day_n] = w
+        if (ev == "unplug" && !(ldate in day_dates)) {
+          day_dates[ldate] = 1
+          day_days++
+        }
+      }
+
+      if (is_weekend(dow) == is_weekend(target_dow) && age_days <= 28.0) {
+        grp_n++
+        grp_type[grp_n] = ev
+        grp_min[grp_n] = mod
+        grp_w[grp_n] = w
+        if (ev == "unplug" && !(ldate in grp_dates)) {
+          grp_dates[ldate] = 1
+          grp_days++
+        }
+      }
+    }
+    END {
+      if (day_days >= req_day) {
+        if (evaluate_bucket(day_type, day_min, day_w, day_n, day_days, req_day)) exit 0
+      }
+      if (evaluate_bucket(grp_type, grp_min, grp_w, grp_n, grp_days, req_group)) exit 0
+      printf "status\tlearning\nsource\tlearned\nsamples\t%d\nrequired\t%d\n", grp_days + 0, req_group
+    }
+  ' "$history_file"
+}
+
+append_history_row() {
+  local event=$1 epoch=$2 ldate=$3 dow=$4 mod=$5 plugged_s=$6 off_ac_s=$7 start_pct=$8 end_pct=$9
+  mkdir -p "$state_dir"
+  local tmp
+  tmp=$(mktemp "$state_dir/.tmp.XXXXXX")
+  local cutoff=$(( epoch - 90 * 86400 ))
+  {
+    printf '# event\tutc_epoch\tlocal_date\tdow\tminute_of_day\tplugg_s\toff_ac_s\tstart_pct\tend_pct\n'
+    if [[ -r $history_file ]]; then
+      awk -F'\t' -v cutoff="$cutoff" '
+        /^#/ { next }
+        NF >= 5 && ($2 + 0) >= cutoff { print }
+      ' "$history_file" | tail -n 199
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$event" "$epoch" "$ldate" "$dow" "$mod" "$plugged_s" "$off_ac_s" "$start_pct" "$end_pct"
+  } >"$tmp"
+  mv -fT "$tmp" "$history_file"
+}

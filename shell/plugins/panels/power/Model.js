@@ -63,7 +63,7 @@ function chargeThresholdActive(device, onBattery, states, rateFresh, limitState)
   if (d.state === s.FullyCharged && fraction < 0.99) return true
   if (d.state !== s.Charging || fraction >= 0.99) return false
   if (rateFresh === false) return false
-  if (limitState === "off" || limitState === "once") return false
+  if (limitState === "off" || limitState === "once" || limitState === "smart-topup") return false
 
   return Number(d.changeRate || 0) <= 0.2 || Number(d.timeToFull || 0) >= 8 * 60 * 60
 }
@@ -123,13 +123,6 @@ function chargeLimitFraction(batteryInfo) {
   return n / 100
 }
 
-function chargeLimitLabel(batteryInfo, tr, fmt) {
-  var t = typeof tr === "function" ? tr : function(key, english) { return english }
-  var info = batteryInfo || {}
-  if (info.limit_mode === "firmware" || !info.limit_end) return t("power.chargeLimit", "Charge limit")
-  return t("power.chargeLimitTo", "Charge to only %1").replace("%1", localizeReading(info.limit_end + "%", fmt))
-}
-
 function formatSleepShort(batteryInfo, fmt) {
   var info = batteryInfo || {}
   if (!info.sleep_duration) return ""
@@ -156,7 +149,75 @@ function isLowS0ix(batteryInfo) {
   return !isNaN(n) && n < 80
 }
 
-function moveFocus(focusRow, profileIndex, dx, dy, hasLimit, hasTopUp, profileCount) {
+var chargeLimitModes = ["off", "on", "smart"]
+
+function chargeLimitModeFromState(limitState, batteryInfo) {
+  var state = String(limitState || "")
+  var info = batteryInfo || {}
+  if (state === "smart" || state === "smart-topup") return "smart"
+  if (state === "once") return info.limit_mode_pref === "smart" ? "smart" : "on"
+  if (state === "on" || state === "mixed") return "on"
+  return "off"
+}
+
+function chargeLimitModeIcon(mode) {
+  if (mode === "smart") return "󱐋"
+  if (mode === "on") return "󰁹"
+  return "󰂄"
+}
+
+function chargeLimitModeLabel(mode, batteryInfo, tr, fmt) {
+  var t = typeof tr === "function" ? tr : function(key, english) { return english }
+  var info = batteryInfo || {}
+  if (mode === "smart") return t("power.limitSmart", "Smart")
+  if (mode === "on") {
+    if (info.limit_mode !== "firmware" && info.limit_end) {
+      return localizeReading(info.limit_end + "%", fmt)
+    }
+    return t("power.limitCap", "Limit")
+  }
+  return t("power.limitOff", "Off")
+}
+
+function localizeTime(raw, fmt) {
+  var f = typeof fmt === "function" ? fmt : function(v) { return String(v) }
+  return String(raw === undefined || raw === null ? "" : raw).replace(/\d/g, function(digit) {
+    return f(Number(digit))
+  })
+}
+
+function smartStatusText(batteryInfo, tr, fmt) {
+  var t = typeof tr === "function" ? tr : function(key, english) { return english }
+  var info = batteryInfo || {}
+  var status = String(info.smart_status || "")
+  if (!status || status === "disabled") return ""
+
+  if (status === "topping_up" && info.smart_target_time) {
+    return t("power.smartToppingUp", "Charging to 100% for %1")
+      .replace("%1", localizeTime(info.smart_target_time, fmt))
+  }
+  if (status === "scheduled" && info.smart_target_time) {
+    var timeLabel = localizeTime(info.smart_target_time, fmt)
+    if (info.smart_source === "manual") {
+      return t("power.smartScheduledManual", "100% by %1 · Manual").replace("%1", timeLabel)
+    }
+    return t("power.smartScheduled", "100% by %1").replace("%1", timeLabel)
+  }
+  if (status === "learning") {
+    return t("power.smartLearning", "Learning routine · %1/%2 days")
+      .replace("%1", localizeReading(info.smart_samples || "0", fmt))
+      .replace("%2", localizeReading(info.smart_required || "4", fmt))
+  }
+  if (status === "docked" || status === "irregular" || status === "completed") {
+    var capLabel = info.limit_mode !== "firmware" && info.limit_end
+      ? localizeReading(info.limit_end + "%", fmt)
+      : t("power.limitCap", "Limit")
+    return t("power.smartHolding", "Holding at %1 · no unplug expected").replace("%1", capLabel)
+  }
+  return ""
+}
+
+function moveFocus(focusRow, profileIndex, dx, dy, hasLimit, hasTopUp, profileCount, limitIndex, limitCount) {
   var rows = []
   if (hasLimit) rows.push("limit")
   if (hasLimit && hasTopUp) rows.push("topup")
@@ -165,19 +226,25 @@ function moveFocus(focusRow, profileIndex, dx, dy, hasLimit, hasTopUp, profileCo
   var rowIdx = rows.indexOf(focusRow)
   if (rowIdx < 0) rowIdx = rows.length - 1
   var pIdx = clampIndex(profileIndex, profileCount)
+  var lCount = limitCount !== undefined ? limitCount : chargeLimitModes.length
+  var lIdx = clampIndex(limitIndex || 0, lCount)
 
   if (dy !== 0) {
     if (rows.length > 1) {
       rowIdx = clampIndex(rowIdx + (dy > 0 ? 1 : -1), rows.length)
-      return { focusRow: rows[rowIdx], profileIndex: pIdx }
+      return { focusRow: rows[rowIdx], limitIndex: lIdx, profileIndex: pIdx }
     }
-    return { focusRow: "profile", profileIndex: clampIndex(pIdx + dy, profileCount) }
+    return { focusRow: "profile", limitIndex: lIdx, profileIndex: clampIndex(pIdx + dy, profileCount) }
   }
 
-  if (dx !== 0 && rows[rowIdx] === "profile") {
-    pIdx = clampIndex(pIdx + dx, profileCount)
+  if (dx !== 0) {
+    if (rows[rowIdx] === "profile") {
+      pIdx = clampIndex(pIdx + dx, profileCount)
+    } else if (rows[rowIdx] === "limit") {
+      lIdx = clampIndex(lIdx + dx, lCount)
+    }
   }
-  return { focusRow: rows[rowIdx], profileIndex: pIdx }
+  return { focusRow: rows[rowIdx], limitIndex: lIdx, profileIndex: pIdx }
 }
 
 // The last 24 hours, oldest first, from the battery service's hourly
@@ -236,7 +303,11 @@ if (typeof module !== "undefined") {
     profileLabel: profileLabel,
     localizeReading: localizeReading,
     chargeLimitFraction: chargeLimitFraction,
-    chargeLimitLabel: chargeLimitLabel,
+    chargeLimitModes: chargeLimitModes,
+    chargeLimitModeFromState: chargeLimitModeFromState,
+    chargeLimitModeIcon: chargeLimitModeIcon,
+    chargeLimitModeLabel: chargeLimitModeLabel,
+    smartStatusText: smartStatusText,
     formatSleepShort: formatSleepShort,
     formatSleepTooltip: formatSleepTooltip,
     isLowS0ix: isLowS0ix,

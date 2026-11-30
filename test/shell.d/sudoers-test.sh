@@ -16,6 +16,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 # (which sudoers reads as "any arguments"), widens a grant and fails here. A new
 # drop-in needs a row: the grant it carries is reviewed here or nowhere.
 declare -A expected=(
+  [omarchy-battery-smart-wake]='%wheel ALL=(root) NOPASSWD: /usr/bin/omarchy-battery-smart-wake ^arm [0-9]{10,12}$, /usr/bin/omarchy-battery-smart-wake clear'
   [omarchy-chromium-claude]='%wheel ALL=(root) NOPASSWD: /usr/bin/omarchy-install-chromium-claude ""'
   [omarchy-dns]='%wheel ALL=(root) NOPASSWD: /usr/bin/omarchy-dns Cloudflare, /usr/bin/omarchy-dns Google, /usr/bin/omarchy-dns AliDNS, /usr/bin/omarchy-dns DHCP'
   [omarchy-locale-generate]="%wheel ALL=(root) NOPASSWD: $(jq -rs 'add | keys | map("/usr/bin/omarchy-locale-generate " + .) | join(", ")' "$registry" "$ROOT/default/i18n/regions.json")"
@@ -110,8 +111,14 @@ omarchy-tzupdate|refuse|/usr/bin/tzupdate|
 omarchy-chromium-claude|permit|/usr/bin/omarchy-install-chromium-claude|
 omarchy-chromium-claude|refuse|/usr/bin/omarchy-install-chromium-claude|--anything
 omarchy-chromium-claude|refuse|/usr/bin/omarchy-install-chromium-claude|/etc/shadow
+omarchy-battery-smart-wake|permit|/usr/bin/omarchy-battery-smart-wake|arm 1796040000
+omarchy-battery-smart-wake|permit|/usr/bin/omarchy-battery-smart-wake|clear
+omarchy-battery-smart-wake|refuse|/usr/bin/omarchy-battery-smart-wake|trigger
+omarchy-battery-smart-wake|refuse|/usr/bin/omarchy-battery-smart-wake|arm 123
+omarchy-battery-smart-wake|refuse|/usr/bin/omarchy-battery-smart-wake|arm 1796040000 --extra
+omarchy-battery-smart-wake|refuse|/usr/bin/omarchy-battery-smart-wake|clear now
 ROWS
-pass "the timezone rule admits zone names and refuses everything else"
+pass "the timezone and smart-battery wake rules admit only their expected arguments"
 pass "the Claude extension rule admits the helper with no arguments and nothing else"
 
 # --- Root halves resolve helpers from a trusted PATH ---

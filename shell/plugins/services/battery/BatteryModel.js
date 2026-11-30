@@ -36,11 +36,35 @@ function profileAfterRead(current, replyText, signalsAtStart, signalsNow) {
   return signalsAtStart === signalsNow ? parseActiveProfile(replyText) : current
 }
 
-// Re-arm the hardware charge limit after a one-time top-up to 100% once the
-// battery finishes charging or external power is unplugged.
-function shouldRearmChargeLimit(topUpOnce, device, onBattery, wasOnBattery, fullyChargedState) {
-  if (!topUpOnce) return false
+function parseTopUpState(text) {
+  var raw = String(text || "").trim()
+  if (!raw) {
+    return { active: false, startedAt: 0, reason: "", windowId: "", targetEpoch: 0, startPct: -1 }
+  }
+  var parts = raw.split("\t")
+  var startedAt = parseInt(parts[0], 10)
+  var targetEpoch = parseInt(parts[3], 10)
+  var startPct = parseInt(parts[4], 10)
+  return {
+    active: true,
+    startedAt: isNaN(startedAt) ? 0 : startedAt,
+    reason: (parts[1] || "manual").trim() || "manual",
+    windowId: (parts[2] || "").trim(),
+    targetEpoch: isNaN(targetEpoch) ? 0 : targetEpoch,
+    startPct: isNaN(startPct) ? -1 : startPct
+  }
+}
+
+// Re-arm the hardware charge limit after a one-time or smart top-up to 100%
+// once the battery finishes charging, external power is unplugged, or a smart
+// top-up stays docked more than 2 hours past its target unplug time.
+function shouldRearmChargeLimit(topUpOnce, device, onBattery, wasOnBattery, fullyChargedState, nowEpoch, targetEpoch) {
+  var active = typeof topUpOnce === "object" && topUpOnce !== null ? !!topUpOnce.active : !!topUpOnce
+  if (!active) return false
   if (wasOnBattery === false && onBattery === true) return true
+  var target = Number(targetEpoch || (typeof topUpOnce === "object" && topUpOnce ? topUpOnce.targetEpoch : 0) || 0)
+  var now = Number(nowEpoch || 0)
+  if (target > 0 && now > 0 && now >= target + 7200) return true
   if (onBattery || !device || !device.isPresent) return false
   return device.state === fullyChargedState || batteryPercentage(device) >= 100
 }
@@ -106,6 +130,7 @@ if (typeof module !== "undefined") {
     shouldWarnLowBattery: shouldWarnLowBattery,
     parseActiveProfile: parseActiveProfile,
     profileAfterRead: profileAfterRead,
+    parseTopUpState: parseTopUpState,
     shouldRearmChargeLimit: shouldRearmChargeLimit,
     parseUsage: parseUsage,
     recordUsage: recordUsage

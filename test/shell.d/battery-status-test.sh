@@ -365,4 +365,29 @@ env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" toggle
 [[ $(env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" status) == "on" ]] || fail "battery-limit toggle turns limit on from off"
 env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" off
 [[ $(env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" status) == "off" ]] || fail "battery-limit disables charge limit"
-pass "omarchy-battery-limit handles status, on, off, once, and toggle"
+
+# Smart mode transitions and re-arming back to smart after once / smart-topup.
+env "${limit_env[@]}" OMARCHY_SMART_SKIP_TIMERS=1 OMARCHY_SMART_SKIP_SHELL=1 "$ROOT/bin/omarchy-battery-limit" smart
+[[ $(env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" status) == "smart" ]] || fail "battery-limit enables smart mode"
+env "${limit_env[@]}" OMARCHY_SMART_SKIP_TIMERS=1 OMARCHY_SMART_SKIP_SHELL=1 "$ROOT/bin/omarchy-battery-limit" once
+[[ $(env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" status) == "once" ]] || fail "battery-limit allows one-time top-up from smart mode"
+env "${limit_env[@]}" OMARCHY_SMART_SKIP_TIMERS=1 OMARCHY_SMART_SKIP_SHELL=1 "$ROOT/bin/omarchy-battery-limit" rearm
+[[ $(env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" status) == "smart" ]] || fail "battery-limit rearm restores smart mode"
+
+# Smart schedule telemetry in omarchy-battery-status --shell.
+printf '80\n' >"$hwdb_dir/power/BAT1/charge_control_end_threshold"
+printf 'smart\n' >"$hwdb_dir/bat-state/mode"
+rm -f "$hwdb_dir/bat-state/top-up-once"
+cat >"$hwdb_dir/bat-state/smart-schedule" <<'SCHED'
+status	scheduled
+source	learned
+target_time	08:00
+start_time	07:00
+samples	6
+required	4
+SCHED
+smart_status_out=$(OMARCHY_POWER_SUPPLY_PATH="$hwdb_dir/power" OMARCHY_SLEEP_RUN_DIR="$hwdb_dir/sleep-run" OMARCHY_BATTERY_STATE_DIR="$hwdb_dir/bat-state" PATH="$hwdb_dir/bin:$PATH" "$ROOT/bin/omarchy-battery-status" --shell)
+grep -Fx $'limit_state\tsmart' <<<"$smart_status_out" >/dev/null || fail "battery status reports smart limit_state" "$smart_status_out"
+grep -Fx $'smart_status\tscheduled' <<<"$smart_status_out" >/dev/null || fail "battery status reports smart_status" "$smart_status_out"
+grep -Fx $'smart_target_time\t08:00' <<<"$smart_status_out" >/dev/null || fail "battery status reports smart_target_time" "$smart_status_out"
+pass "omarchy-battery-limit and battery-status handle smart mode, rearm, and telemetry"

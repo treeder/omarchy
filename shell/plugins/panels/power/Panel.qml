@@ -18,6 +18,7 @@ Panel {
   property string activeProfile: ""
   property int profileIndex: 0
   property string activeChargeLimit: ""
+  property int limitIndex: 0
   property string focusRow: "profile"
   property string chargeLimitError: ""
   property bool cursorActive: false
@@ -33,11 +34,15 @@ Panel {
     return !!(device && device.isPresent)
   }
   readonly property bool chargeLimitSupported: root.batteryInfo.limit_supported === "1"
-  readonly property bool chargeLimitEnabled: root.activeChargeLimit === "on" || root.activeChargeLimit === "once"
+  readonly property var chargeLimitModes: Model.chargeLimitModes
+  readonly property string selectedChargeLimitMode: Model.chargeLimitModeFromState(root.activeChargeLimit, root.batteryInfo)
+  readonly property bool chargeLimitEnabled: root.selectedChargeLimitMode !== "off"
   readonly property real chargeLimitFraction: Model.chargeLimitFraction(root.batteryInfo)
-  readonly property string chargeLimitLabel: Model.chargeLimitLabel(root.batteryInfo, Commons.I18n.t, Commons.I18n.formatNumber)
+  readonly property string smartStatusLabel: root.selectedChargeLimitMode === "smart"
+    ? Model.smartStatusText(root.batteryInfo, Commons.I18n.t, Commons.I18n.formatNumber) : ""
   readonly property bool showTopUpButton: root.chargeLimitSupported && root.chargeLimitEnabled
-  readonly property bool toppingUpOnce: root.chargeLimitSupported && root.activeChargeLimit === "once"
+  readonly property bool toppingUpOnce: root.chargeLimitSupported
+    && (root.activeChargeLimit === "once" || root.activeChargeLimit === "smart-topup")
   readonly property string sleepShort: Model.formatSleepShort(root.batteryInfo, Commons.I18n.formatNumber)
   readonly property string sleepTooltip: Model.formatSleepTooltip(root.batteryInfo, Commons.I18n.formatNumber)
   readonly property bool sleepLowS0ix: Model.isLowS0ix(root.batteryInfo)
@@ -59,15 +64,19 @@ Panel {
       dy,
       chargeLimitSupported,
       showTopUpButton,
-      profiles.length
+      profiles.length,
+      limitIndex,
+      chargeLimitModes.length
     )
     focusRow = next.focusRow
+    limitIndex = next.limitIndex
     profileIndex = next.profileIndex
   }
 
   function activateCursor() {
     if (focusRow === "limit" && chargeLimitSupported) {
-      toggleChargeLimit()
+      if (limitIndex >= 0 && limitIndex < chargeLimitModes.length)
+        setChargeLimit(chargeLimitModes[limitIndex])
       return
     }
     if (focusRow === "topup" && showTopUpButton) {
@@ -253,6 +262,10 @@ Panel {
     batteryInfo = next
     if (!limitProc.running && next.limit_state) {
       activeChargeLimit = next.limit_state
+      if (opened && !cursorActive) {
+        var lIdx = chargeLimitModes.indexOf(Model.chargeLimitModeFromState(next.limit_state, next))
+        if (lIdx >= 0) limitIndex = lIdx
+      }
     }
     if (next.limit_supported !== "1" && focusRow !== "profile") {
       focusRow = "profile"
@@ -291,17 +304,15 @@ Panel {
     if (!mode || limitProc.running || !chargeLimitSupported) return
     chargeLimitError = ""
     activeChargeLimit = mode
+    var lIdx = chargeLimitModes.indexOf(mode)
+    if (lIdx >= 0) limitIndex = lIdx
     if (mode === "off" && focusRow === "topup") focusRow = "limit"
     limitProc.command = ["omarchy-battery-limit", mode]
     limitProc.running = true
   }
 
-  function toggleChargeLimit() {
-    setChargeLimit(chargeLimitEnabled ? "off" : "on")
-  }
-
   function toggleTopUpOnce() {
-    setChargeLimit(toppingUpOnce ? "on" : "once")
+    setChargeLimit(toppingUpOnce ? selectedChargeLimitMode : "once")
   }
 
   function togglePercentage() {
@@ -336,6 +347,8 @@ Panel {
       refresh()
       var idx = profiles.indexOf(activeProfile)
       profileIndex = idx >= 0 ? idx : 0
+      var lIdx = chargeLimitModes.indexOf(selectedChargeLimitMode)
+      limitIndex = lIdx >= 0 ? lIdx : 0
       focusRow = "profile"
       cursorActive = false
     }
@@ -610,7 +623,7 @@ Panel {
             x: Math.round(barTrack.width * (LayoutMirroring.enabled ? 1 - root.chargeLimitFraction : root.chargeLimitFraction)) - width / 2
             anchors.verticalCenter: barTrack.verticalCenter
             color: root.bar.foreground
-            opacity: root.chargeLimitFraction > 0 && root.activeChargeLimit === "on" ? 0.65 : 0
+            opacity: root.chargeLimitFraction > 0 && (root.activeChargeLimit === "on" || root.activeChargeLimit === "smart") ? 0.65 : 0
 
             Behavior on opacity { NumberAnimation { duration: Style.duration(160) } }
           }
@@ -832,7 +845,7 @@ Panel {
           }
         }
 
-        // ---------- Battery saver: charge limit toggle (+ contextual one-time top-up) ----------
+        // ---------- Battery saver: charge limit selector (+ smart status & one-time top-up) ----------
         PanelSeparator {
           visible: root.chargeLimitSupported
           foreground: root.bar.foreground
@@ -844,110 +857,137 @@ Panel {
           spacing: Style.space(10)
 
           PanelSectionHeader {
+            id: limitHeader
             text: Commons.I18n.t("power.batterySaver")
             foreground: root.bar.foreground
             fontFamily: root.bar.fontFamily
           }
 
-          // The two switches sit as close as the battery stats lines above.
-          Column {
+          Row {
+            id: limitRow
             width: parent.width
-            spacing: Style.spacing.labelGap
+            spacing: Style.space(6)
 
-            Item {
-              width: parent.width
-              implicitHeight: limitLabel.implicitHeight
+            readonly property real cellWidth: root.chargeLimitModes.length > 0
+              ? (width - spacing * (root.chargeLimitModes.length - 1)) / root.chargeLimitModes.length
+              : 0
 
-              InfoLabel {
-                id: limitLabel
-                text: root.chargeLimitLabel
-                elide: Text.ElideRight
-                anchors.left: parent.left
-                anchors.right: limitSwitch.left
-                anchors.rightMargin: Style.space(8)
-              }
-
-              ToggleSwitch {
-                id: limitSwitch
-                checked: root.chargeLimitEnabled
-                busy: limitProc.running
-                trackHeight: Math.round(limitLabel.font.pixelSize * 1.2)
-                cursorPad: Style.space(3)
-                hasCursor: root.cursorActive && root.focusRow === "limit"
+            Repeater {
+              model: root.chargeLimitModes
+              Button {
+                required property var modelData
+                required property int index
+                width: limitRow.cellWidth
+                iconText: Model.chargeLimitModeIcon(String(modelData))
+                iconSize: Style.font.title
+                text: Model.chargeLimitModeLabel(String(modelData), root.batteryInfo, Commons.I18n.t, Commons.I18n.formatNumber)
+                fontSize: Style.font.bodySmall
                 foreground: root.bar.foreground
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
+                fontFamily: root.bar.fontFamily
+                horizontalPadding: Style.spacing.controlPaddingX
+                verticalPadding: Style.spacing.controlPaddingY + Style.space(2)
+                bordered: true
+                active: root.selectedChargeLimitMode === modelData
+                hasCursor: root.cursorActive && root.focusRow === "limit" && root.limitIndex === index
+                onClicked: root.setChargeLimit(String(modelData))
                 onHovered: function(h) {
                   if (h) {
                     root.cursorActive = true
                     root.focusRow = "limit"
+                    root.limitIndex = index
                   }
                 }
-                onToggled: root.toggleChargeLimit()
               }
             }
+          }
 
-            // Collapsing container matching the Wi-Fi band pills so toggling the
-            // charge limit smoothly slides the section below instead of snapping.
-            Item {
-              id: topUpClip
+          Item {
+            id: smartStatusClip
+            width: parent.width
+            clip: height < smartStatusTextItem.implicitHeight
+            visible: height > 0
+            height: root.smartStatusLabel !== "" ? smartStatusTextItem.implicitHeight : 0
+            opacity: root.smartStatusLabel !== "" ? 1 : 0
+
+            Behavior on height {
+              NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+            }
+            Behavior on opacity {
+              NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+            }
+
+            Text {
+              id: smartStatusTextItem
+              text: root.smartStatusLabel
+              textFormat: Text.PlainText
+              color: Qt.darker(root.bar.foreground, 1.35)
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
               width: parent.width
-              // Clip only while collapsing/expanding so topUpSwitch's outer cursor
-              // ring isn't trimmed along the right/vertical edges at rest.
-              clip: height < topUpRow.implicitHeight
-              visible: height > 0
-              height: root.showTopUpButton ? topUpRow.implicitHeight : 0
-              opacity: root.showTopUpButton ? 1 : 0
+            }
+          }
 
-              Behavior on height {
-                NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+          // Collapsing container matching the Wi-Fi band pills so toggling the
+          // charge limit smoothly slides the section below instead of snapping.
+          Item {
+            id: topUpClip
+            width: parent.width
+            // Clip only while collapsing/expanding so topUpSwitch's outer cursor
+            // ring isn't trimmed along the right/vertical edges at rest.
+            clip: height < topUpRow.implicitHeight
+            visible: height > 0
+            height: root.showTopUpButton ? topUpRow.implicitHeight : 0
+            opacity: root.showTopUpButton ? 1 : 0
+
+            Behavior on height {
+              NumberAnimation { duration: Style.duration(140); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+            }
+            Behavior on opacity {
+              NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+            }
+
+            Item {
+              id: topUpRow
+              width: parent.width
+              implicitHeight: topUpLabel.implicitHeight
+
+              InfoLabel {
+                id: topUpLabel
+                text: Commons.I18n.t("power.topUpOnce")
+                font.italic: true
+                elide: Text.ElideRight
+                anchors.left: parent.left
+                anchors.right: topUpSwitch.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
               }
-              Behavior on opacity {
-                NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+
+              ToggleSwitch {
+                id: topUpSwitch
+                checked: root.toppingUpOnce
+                busy: limitProc.running
+                interactive: false
+                cursorRing: true
+                trackHeight: Math.round(topUpLabel.font.pixelSize * 1.2)
+                cursorPad: Style.space(3)
+                hasCursor: root.cursorActive && root.focusRow === "topup"
+                foreground: root.bar.foreground
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
               }
 
-              Item {
-                id: topUpRow
-                width: parent.width
-                implicitHeight: topUpLabel.implicitHeight
-
-                InfoLabel {
-                  id: topUpLabel
-                  text: Commons.I18n.t("power.topUpOnce")
-                  font.italic: true
-                  elide: Text.ElideRight
-                  anchors.left: parent.left
-                  anchors.right: topUpSwitch.left
-                  anchors.rightMargin: Style.space(8)
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-
-                ToggleSwitch {
-                  id: topUpSwitch
-                  checked: root.toppingUpOnce
-                  busy: limitProc.running
-                  interactive: false
-                  cursorRing: true
-                  trackHeight: Math.round(limitLabel.font.pixelSize * 1.2)
-                  cursorPad: Style.space(3)
-                  hasCursor: root.cursorActive && root.focusRow === "topup"
-                  foreground: root.bar.foreground
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-
-                MouseArea {
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onContainsMouseChanged: {
-                    if (containsMouse) {
-                      root.cursorActive = true
-                      root.focusRow = "topup"
-                    }
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onContainsMouseChanged: {
+                  if (containsMouse) {
+                    root.cursorActive = true
+                    root.focusRow = "topup"
                   }
-                  onClicked: root.toggleTopUpOnce()
                 }
+                onClicked: root.toggleTopUpOnce()
               }
             }
           }
