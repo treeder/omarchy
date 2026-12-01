@@ -161,16 +161,27 @@ run_smart "$c7" "$(( t_unplug + 300 ))" record-plug
 [[ ! -f $c7/state/smart-history.tsv ]] || fail "brief 5m/1% unplug is discarded"
 
 # Now plug for 3h, unplug, stay on battery 20m -> MUST commit.
-t_unplug2=$(( t_unplug + 300 + 10800 ))
+# First simulate a brief 5m cable bump 1h before the real unplug to verify
+# plugged_since is restored rather than resetting the 2h plugged minimum.
+t_bump=$(( t_unplug + 300 + 10800 ))
+printf '80\n' >"$c7/power/BAT1/capacity"
+printf '0\n' >"$c7/power/ACAD/online"
+run_smart "$c7" "$t_bump" record-unplug
+printf '1\n' >"$c7/power/ACAD/online"
+printf '79\n' >"$c7/power/BAT1/capacity"
+run_smart "$c7" "$(( t_bump + 300 ))" record-plug
+[[ ! -f $c7/state/smart-history.tsv ]] || fail "brief 5m bump after 3h plugged is discarded"
+
+t_unplug2=$(( t_bump + 300 + 3600 ))
 printf '80\n' >"$c7/power/BAT1/capacity"
 printf '0\n' >"$c7/power/ACAD/online"
 run_smart "$c7" "$t_unplug2" record-unplug
 printf '1\n' >"$c7/power/ACAD/online"
 printf '72\n' >"$c7/power/BAT1/capacity"
 run_smart "$c7" "$(( t_unplug2 + 1200 ))" record-plug
-[[ -r $c7/state/smart-history.tsv ]] || fail "meaningful 20m unplug is committed to history"
+[[ -r $c7/state/smart-history.tsv ]] || fail "meaningful 20m unplug after brief cable bump is committed to history"
 grep -q '^unplug'$'\t' "$c7/state/smart-history.tsv" || fail "committed row has unplug type"
-pass "smart charging filters brief cable bumps and records real unplugs"
+pass "smart charging filters brief cable bumps, preserves plugged_since, and records real unplugs"
 
 # --- 8. Manual target override precedence + auto reset + EWMA charge duration ---
 c8=$(make_case_dir manual)
@@ -190,9 +201,14 @@ grep -Fx $'smart_target_time\t07:45' <<<"$tue_m" >/dev/null || fail "weekdays gr
 sun_m=$(run_smart "$c8" "$(date -d '2026-12-06 01:00:00' +%s)" status --shell)
 grep -Fx $'smart_target_time\t08:30' <<<"$sun_m" >/dev/null || fail "daily default applies when no group/day override exists" "$sun_m"
 
-# Saturday is off, so on Saturday 01:00 the next scheduled window is Sunday 08:30 (>20h away, so docked today).
+# Saturday is off, so on Saturday 01:00 the next scheduled window is Sunday 08:30 (>24h away, so docked today).
 sat_m=$(run_smart "$c8" "$(date -d '2026-12-05 01:00:00' +%s)" status --shell)
 grep -Fx $'smart_status\tdocked' <<<"$sat_m" >/dev/null || fail "explicit day off holds at limit" "$sat_m"
+
+# Plugging in at 09:00 after today's 07:45 target schedules tomorrow's 07:45 (within 24h horizon).
+morning_m=$(run_smart "$c8" "$(date -d '2026-12-01 09:00:00' +%s)" status --shell)
+grep -Fx $'smart_status\tscheduled' <<<"$morning_m" >/dev/null || fail "morning plug-in schedules next day within 24h" "$morning_m"
+grep -Fx $'smart_target_time\t07:45' <<<"$morning_m" >/dev/null || fail "morning plug-in targets next weekday time" "$morning_m"
 
 # EWMA charge duration updates lead time (default 50m -> slow 90m top-up nudges lead time up).
 run_smart "$c8" "$(date -d '2026-12-01 01:00:00' +%s)" record-charge-duration 5400 80 100
@@ -304,4 +320,113 @@ env "${wake_env[@]}" OMARCHY_SMART_NOW="$(( wake_now + 3610 ))" \
   /bin/bash -p "$ROOT/bin/omarchy-battery-smart-wake" trigger
 grep -Fx 'lift:false' "$c9/wake.log" >/dev/null || fail "trigger lifts threshold when lid is open"
 ! grep -Fx 'systemctl:suspend' "$c9/wake.log" >/dev/null || fail "trigger does not suspend when lid is open"
+
+# Trigger when UPower fails does NOT mark triggered or delete epoch file.
+rm -f "$c9/run/battery-smart-triggered"
+printf '%s\n' "$(( wake_now + 3600 ))" >"$c9/run/battery-smart-wake.epoch"
+cat >"$c9/bin/busctl" <<'STUB'
+#!/bin/bash
+exit 1
+STUB
+chmod +x "$c9/bin/busctl"
+if env "${wake_env[@]}" OMARCHY_SMART_WAKE_RETRY_DELAY=0 OMARCHY_SMART_NOW="$(( wake_now + 3610 ))" \
+  /bin/bash -p "$ROOT/bin/omarchy-battery-smart-wake" trigger >/dev/null 2>&1; then
+  fail "trigger fails when UPower charge threshold lift fails"
+fi
+[[ ! -e $c9/run/battery-smart-triggered ]] || fail "failed trigger does not write battery-smart-triggered"
+[[ -e $c9/run/battery-smart-wake.epoch ]] || fail "failed trigger preserves battery-smart-wake.epoch"
 pass "omarchy-battery-smart-wake validates epochs, lifts thresholds, and re-suspends only closed RTC wakes"
+
+# --- 10. Wake reconciliation avoids re-trigger loops and stale >3h uncapped state ---
+c10=$(make_case_dir wake-reconcile)
+printf 'smart\n' >"$c10/state/mode"
+printf 'daily=08:00\n' >"$c10/config/battery-smart.conf"
+cat >"$c10/bin/omarchy-battery-limit" <<STUB
+#!/bin/bash
+printf 'limit:%s\n' "\$*" >>"$c10/limit.log"
+if [[ \$1 == "rearm" ]]; then
+  rm -f "$c10/state/top-up-once"
+fi
+STUB
+chmod +x "$c10/bin/omarchy-battery-limit"
+
+# Schedule Tuesday 08:00 window, then simulate root RTC wake at 07:00.
+run_smart "$c10" "$(date -d '2026-12-01 01:00:00' +%s)" sync
+trig_tue=$(date -d '2026-12-01 07:00:00' +%s)
+printf '%s\n' "$trig_tue" >"$c10/run/battery-smart-triggered"
+printf '88\n' >"$c10/power/BAT1/capacity"
+run_smart "$c10" "$(date -d '2026-12-01 07:20:00' +%s)" sync
+grep -q $'\tsmart\t2026-12-01T08:00\t' "$c10/state/top-up-once" || fail "RTC wake reconciliation creates smart top-up-once"
+
+# Complete window and remove top-up-once while leaving root-owned marker behind:
+# subsequent sync must NOT re-trigger top-up for the completed window.
+run_smart "$c10" "$(date -d '2026-12-01 07:50:00' +%s)" complete-window "2026-12-01T08:00"
+rm -f "$c10/state/top-up-once"
+run_smart "$c10" "$(date -d '2026-12-01 07:55:00' +%s)" sync
+[[ ! -f $c10/state/top-up-once ]] || fail "stale battery-smart-triggered does not re-trigger completed window"
+
+# Waking >3h after an unhandled RTC wake must rearm the hardware cap instead of leaving it off.
+rm -f "$c10/state/smart-last-completed" "$c10/state/smart-last-wake-handled" "$c10/state/top-up-once" "$c10/limit.log"
+run_smart "$c10" "$(date -d '2026-12-02 01:00:00' +%s)" sync
+trig_wed=$(date -d '2026-12-02 07:00:00' +%s)
+printf '%s\n' "$trig_wed" >"$c10/run/battery-smart-triggered"
+printf '100\n' >"$c10/power/BAT1/capacity"
+OMARCHY_BATTERY_STATE_DIR="$c10/state" \
+OMARCHY_BATTERY_CONFIG_FILE="$c10/config/battery-smart.conf" \
+OMARCHY_POWER_SUPPLY_PATH="$c10/power" \
+OMARCHY_SMART_WAKE_RUN_DIR="$c10/run" \
+OMARCHY_SMART_NOW="$(date -d '2026-12-02 10:30:00' +%s)" \
+OMARCHY_SMART_SKIP_TIMERS=1 \
+OMARCHY_SMART_SKIP_SHELL=1 \
+OMARCHY_SMART_SKIP_LIMIT_APPLY=0 \
+PATH="$c10/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-battery-smart" sync
+grep -Fx 'limit:rearm' "$c10/limit.log" >/dev/null || fail "waking >3h after RTC wake rearms hardware charge limit"
+pass "RTC wake reconciliation avoids re-trigger loops and rearms stale wakes"
+
+# --- 11. Per-day docked guard, read-only status (no sudo), and DST gap ---
+c11=$(make_case_dir day-docked-dst)
+printf 'smart\n' >"$c11/state/mode"
+# Unplug Mon-Thu at 08:00, stay docked every Friday (0 Friday unplugs).
+for d in 2026-11-16 2026-11-17 2026-11-18 2026-11-19 2026-11-23 2026-11-24 2026-11-25 2026-11-26; do
+  add_unplug_row "$c11/state/smart-history.tsv" "$d 08:00:00"
+done
+for d in 2026-11-13 2026-11-20 2026-11-27; do
+  add_stay_row "$c11/state/smart-history.tsv" "$d 08:00:00"
+done
+fri_out=$(run_smart "$c11" "$(date -d '2026-12-04 01:00:00' +%s)" status --shell)
+grep -Fx $'smart_status\tdocked' <<<"$fri_out" >/dev/null || fail "per-day docked guard holds on always-docked Fridays" "$fri_out"
+[[ ! -f $c11/state/smart-schedule ]] || fail "read-only status does not mutate smart-schedule"
+
+# status and disabled sync must not call sudo when no wake timer is armed.
+cat >"$c11/bin/sudo" <<STUB
+#!/bin/bash
+printf 'sudo:%s\n' "\$*" >>"$c11/sudo.log"
+exit 0
+STUB
+cat >"$c11/bin/fake-wake" <<'STUB'
+#!/bin/bash
+exit 0
+STUB
+chmod +x "$c11/bin/sudo" "$c11/bin/fake-wake"
+printf 'off\n' >"$c11/state/mode"
+OMARCHY_BATTERY_STATE_DIR="$c11/state" \
+OMARCHY_BATTERY_CONFIG_FILE="$c11/config/battery-smart.conf" \
+OMARCHY_POWER_SUPPLY_PATH="$c11/power" \
+OMARCHY_SMART_WAKE_RUN_DIR="$c11/run" \
+OMARCHY_SMART_WAKE_HELPER="$c11/bin/fake-wake" \
+OMARCHY_SMART_NOW="$(date -d '2026-12-04 01:00:00' +%s)" \
+OMARCHY_SMART_SKIP_TIMERS=0 \
+OMARCHY_SMART_SKIP_SHELL=1 \
+OMARCHY_SMART_SKIP_LIMIT_APPLY=1 \
+PATH="$c11/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-battery-smart" sync
+[[ ! -s $c11/sudo.log ]] || fail "disabled sync without armed wake timer does not invoke sudo" "$(<"$c11/sudo.log")"
+
+# Spring-forward DST gap (2026-03-08 02:30 in America/Los_Angeles) does not crash sync.
+printf 'smart\n' >"$c11/state/mode"
+printf 'daily=02:30\n' >"$c11/config/battery-smart.conf"
+dst_now=$(TZ="America/Los_Angeles" date -d "2026-03-08 00:30:00" +%s)
+dst_out=$(TZ="America/Los_Angeles" run_smart "$c11" "$dst_now" status --shell)
+grep -Fx $'smart_status\tscheduled' <<<"$dst_out" >/dev/null || fail "DST spring-forward gap resolves without crashing" "$dst_out"
+pass "per-day docked guard, read-only status without sudo, and DST spring-forward work"

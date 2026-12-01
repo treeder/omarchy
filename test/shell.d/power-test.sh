@@ -134,6 +134,7 @@ assertEqual(power.smartStatusText({ smart_status: 'scheduled', smart_source: 'ma
 assertEqual(power.smartStatusText({ smart_status: 'topping_up', smart_target_time: '08:00' }), 'Charging to 100% for 08:00', 'power formats active smart top-up')
 assertEqual(power.smartStatusText({ smart_status: 'learning', smart_samples: '2', smart_required: '4' }), 'Learning routine · 2/4 days', 'power formats smart learning progress')
 assertEqual(power.smartStatusText({ smart_status: 'docked', limit_mode: 'threshold', limit_end: '80' }), 'Holding at 80% · no unplug expected', 'power formats docked smart holding message')
+assertEqual(power.smartStatusText({ limit_state: 'once', smart_status: 'scheduled', smart_target_time: '08:00' }), '', 'power hides scheduled smart status during manual top-up-once')
 
 const hour = 3600
 const now = 500 * hour + 120

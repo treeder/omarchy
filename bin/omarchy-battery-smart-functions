@@ -21,8 +21,10 @@ atomic_write() {
   dir=$(dirname -- "$target")
   mkdir -p "$dir"
   tmp=$(mktemp "$dir/.tmp.XXXXXX")
-  cat >"$tmp"
-  mv -fT "$tmp" "$target"
+  if ! cat >"$tmp" || ! mv -fT "$tmp" "$target"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 read_mode() {
@@ -129,6 +131,26 @@ validate_hhmm() {
   printf '%02d:%02d\n' "$hh" "$mm"
 }
 
+resolve_local_epoch() {
+  local day_date=$1 hhmm=$2 ep
+  if ep=$(date -d "$day_date ${hhmm}:00" +%s 2>/dev/null); then
+    printf '%s\n' "$ep"
+    return 0
+  fi
+
+  # Handle spring-forward DST gaps where the wall-clock hour does not exist.
+  local hh=$(( 10#${hhmm%%:*} )) mm=$(( 10#${hhmm##*:} ))
+  if (( hh < 23 )); then
+    local shifted
+    shifted=$(printf '%02d:%02d' "$(( hh + 1 ))" "$mm")
+    if ep=$(date -d "$day_date ${shifted}:00" +%s 2>/dev/null); then
+      printf '%s\n' "$ep"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 read_manual_override() {
   local dow=$1
   [[ -r $config_file ]] || return 1
@@ -185,7 +207,7 @@ rewrite_target_config() {
   mkdir -p "$(dirname -- "$config_file")"
   local tmp
   tmp=$(mktemp "$(dirname -- "$config_file")/.tmp.XXXXXX")
-  {
+  if ! {
     if [[ -r $config_file ]]; then
       awk -F'=' -v k="$key" '
         {
@@ -193,15 +215,18 @@ rewrite_target_config() {
           sub(/#.*/, "", line)
           gsub(/[[:space:]]/, "", line)
           split(line, parts, "=")
-          if (tolower(parts[1]) != k) print $0
+          k1 = tolower(parts[1])
+          if (k1 != k && !(k == "daily" && k1 == "default")) print $0
         }
       ' "$config_file"
     fi
     if [[ -n $new_value ]]; then
       printf '%s=%s\n' "$key" "$new_value"
     fi
-  } >"$tmp"
-  mv -fT "$tmp" "$config_file"
+  } >"$tmp" || ! mv -fT "$tmp" "$config_file"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 # Predict target unplug time for a given local day-of-week using exponential
@@ -255,11 +280,12 @@ predict_for_dow() {
       return d
     }
     function evaluate_bucket(ev_type, ev_min, ev_w, n, days_count, req_count,
-                             w_unplug, w_stay, ratio, i, j, c, cw, best_w, best_c,
-                             k, m, off, tmp_off, tmp_w, cum, target, rounded, hh, mm) {
+                             w_unplug, w_stay, unplug_n, stay_n, u_min, u_w, ratio, i, j, c, cw, best_w, best_c,
+                             k, c_off, c_w, off, tmp_off, tmp_w, cum, target, rounded, hh, mm) {
       w_unplug = 0
       w_stay = 0
       unplug_n = 0
+      stay_n = 0
       for (i = 1; i <= n; i++) {
         if (ev_type[i] == "unplug") {
           w_unplug += ev_w[i]
@@ -268,12 +294,13 @@ predict_for_dow() {
           u_w[unplug_n] = ev_w[i]
         } else if (ev_type[i] == "stay") {
           w_stay += ev_w[i]
+          stay_n++
         }
       }
 
       if (w_unplug + w_stay > 0) {
         ratio = w_unplug / (w_unplug + w_stay)
-        if (ratio < 0.40 && (w_stay > 0) && (days_count >= req_count || w_stay >= 2.0)) {
+        if (ratio < 0.40 && (w_stay > 0) && (days_count >= req_count || stay_n >= req_count || w_stay >= 2.0)) {
           printf "status\tdocked\nsource\tlearned\nsamples\t%d\nrequired\t%d\n", days_count, req_count
           return 1
         }
@@ -380,10 +407,10 @@ predict_for_dow() {
       }
     }
     END {
-      if (day_days >= req_day) {
-        if (evaluate_bucket(day_type, day_min, day_w, day_n, day_days, req_day)) exit 0
+      if (day_n > 0) {
+        if (evaluate_bucket(day_type, day_min, day_w, day_n, day_days + 0, req_day)) exit 0
       }
-      if (evaluate_bucket(grp_type, grp_min, grp_w, grp_n, grp_days, req_group)) exit 0
+      if (evaluate_bucket(grp_type, grp_min, grp_w, grp_n, grp_days + 0, req_group)) exit 0
       printf "status\tlearning\nsource\tlearned\nsamples\t%d\nrequired\t%d\n", grp_days + 0, req_group
     }
   ' "$history_file"
@@ -395,7 +422,7 @@ append_history_row() {
   local tmp
   tmp=$(mktemp "$state_dir/.tmp.XXXXXX")
   local cutoff=$(( epoch - 90 * 86400 ))
-  {
+  if ! {
     printf '# event\tutc_epoch\tlocal_date\tdow\tminute_of_day\tplugg_s\toff_ac_s\tstart_pct\tend_pct\n'
     if [[ -r $history_file ]]; then
       awk -F'\t' -v cutoff="$cutoff" '
@@ -405,6 +432,8 @@ append_history_row() {
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "$event" "$epoch" "$ldate" "$dow" "$mod" "$plugged_s" "$off_ac_s" "$start_pct" "$end_pct"
-  } >"$tmp"
-  mv -fT "$tmp" "$history_file"
+  } >"$tmp" || ! mv -fT "$tmp" "$history_file"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }

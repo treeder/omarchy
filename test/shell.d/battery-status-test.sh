@@ -374,6 +374,22 @@ env "${limit_env[@]}" OMARCHY_SMART_SKIP_TIMERS=1 OMARCHY_SMART_SKIP_SHELL=1 "$R
 env "${limit_env[@]}" OMARCHY_SMART_SKIP_TIMERS=1 OMARCHY_SMART_SKIP_SHELL=1 "$ROOT/bin/omarchy-battery-limit" rearm
 [[ $(env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" status) == "smart" ]] || fail "battery-limit rearm restores smart mode"
 
+# Cancelling an active smart-topup via `smart` marks its window completed and
+# keeps the hardware cap enabled rather than immediately re-triggering.
+mkdir -p "$hwdb_dir/smart-cfg"
+printf 'daily=08:00\n' >"$hwdb_dir/smart-cfg/battery-smart.conf"
+in_window_now=$(TZ=UTC date -d "2026-12-01 07:30:00" +%s)
+printf '%s\tsmart\t2026-12-01T08:00\t%s\t80\n' "$(( in_window_now - 600 ))" "$(( in_window_now + 1800 ))" >"$hwdb_dir/limit-state/top-up-once"
+printf 'false\n' >"$hwdb_dir/upower-limit-enabled"
+TZ=UTC env "${limit_env[@]}" \
+  PATH="$hwdb_dir/bin:$ROOT/bin:$PATH" \
+  OMARCHY_BATTERY_CONFIG_FILE="$hwdb_dir/smart-cfg/battery-smart.conf" \
+  OMARCHY_SMART_NOW="$in_window_now" \
+  OMARCHY_SMART_SKIP_TIMERS=1 OMARCHY_SMART_SKIP_SHELL=1 \
+  "$ROOT/bin/omarchy-battery-limit" smart
+[[ $(env "${limit_env[@]}" "$ROOT/bin/omarchy-battery-limit" status) == "smart" ]] || fail "cancelling active smart-topup via smart keeps hardware cap enabled"
+[[ ! -f $hwdb_dir/limit-state/top-up-once ]] || fail "cancelling active smart-topup does not immediately re-trigger top-up-once"
+
 # Smart schedule telemetry in omarchy-battery-status --shell.
 printf '80\n' >"$hwdb_dir/power/BAT1/charge_control_end_threshold"
 printf 'smart\n' >"$hwdb_dir/bat-state/mode"

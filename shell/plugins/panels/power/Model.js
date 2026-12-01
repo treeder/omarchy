@@ -189,6 +189,7 @@ function localizeTime(raw, fmt) {
 function smartStatusText(batteryInfo, tr, fmt) {
   var t = typeof tr === "function" ? tr : function(key, english) { return english }
   var info = batteryInfo || {}
+  if (info.limit_state === "once") return ""
   var status = String(info.smart_status || "")
   if (!status || status === "disabled") return ""
 

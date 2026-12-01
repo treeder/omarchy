@@ -134,7 +134,7 @@ if unshare --user --map-root-user --mount true 2>/dev/null; then
   poison_dir="$test_tmp/poison"
   poison_ran="$test_tmp/poison-ran"
   mkdir -p "$poison_dir"
-  for helper in awk dirname grep install jq localedef mktemp rm sed tee tr; do
+  for helper in awk date dirname grep install jq localedef mktemp rm sed tee tr; do
     cat >"$poison_dir/$helper" <<SH
 #!/bin/bash
 printf '%s\n' "$helper" >>"$poison_ran"
@@ -225,6 +225,19 @@ SH
     fail "root omarchy-theme-set-browser-policy skips a managed directory that is a symlink"
   [[ ! -e $etc/opt/chrome ]] ||
     fail "root omarchy-theme-set-browser-policy does not create a policy root for a browser that is not installed"
+
+  # omarchy-battery-smart-wake as root pins PATH and ignores caller overrides
+  # for clock and run dir: 1000000000 is far in the past unless OMARCHY_SMART_NOW
+  # is honored, so arming it must fail without touching the caller's run dir.
+  etc=$(scratch_etc smart-wake)
+  mkdir -p "$test_tmp/wake-override"
+  if OMARCHY_SMART_NOW=999999900 OMARCHY_SMART_WAKE_RUN_DIR="$test_tmp/wake-override" \
+    as_root "$etc" -p "$ROOT/bin/omarchy-battery-smart-wake" arm 1000000000 </dev/null >/dev/null 2>&1; then
+    fail "root omarchy-battery-smart-wake ignores caller OMARCHY_SMART_NOW override"
+  fi
+  [[ -z $(ls -A "$test_tmp/wake-override") ]] ||
+    fail "root omarchy-battery-smart-wake ignores caller OMARCHY_SMART_WAKE_RUN_DIR override"
+  assert_trusted_path omarchy-battery-smart-wake
 
   pass "root helpers resolve system tools from a trusted PATH and honor no caller overrides"
 else

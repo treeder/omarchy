@@ -175,6 +175,12 @@ case "$action" in
     notify_shell
     ;;
   smart)
+    if [[ -r $once_file ]]; then
+      IFS=$'\t' read -r _ once_reason once_window _ <"$once_file" || true
+      if [[ $once_reason == "smart" && -n ${once_window:-} ]]; then
+        smart_cmd complete-window "$once_window"
+      fi
+    fi
     apply_threshold true
     write_saved_mode "smart"
     rm -f "$once_file"
