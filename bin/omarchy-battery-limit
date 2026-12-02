@@ -1,8 +1,9 @@
 #!/bin/bash
 
-# omarchy:summary=Manage the battery charge limit (80% cap, 100% once, or full)
+# omarchy:summary=Manage the battery charge limit (80% cap, Smart adaptive, 100% once, or full)
 # omarchy:subcommand=status [--shell] — Show the current battery charge limit state
 # omarchy:subcommand=on — Enable the hardware battery charge limit
+# omarchy:subcommand=smart — Hold at 80% and charge to 100% before typical unplug time
 # omarchy:subcommand=off — Disable the charge limit and allow full charging
 # omarchy:subcommand=once — Charge to 100% once, then re-enable the limit automatically
 # omarchy:subcommand=toggle — Toggle the battery charge limit on or off
@@ -10,11 +11,12 @@
 set -euo pipefail
 
 state_dir="${OMARCHY_BATTERY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/battery}"
+mode_file="$state_dir/mode"
 once_file="$state_dir/top-up-once"
 power_supply_path="${OMARCHY_POWER_SUPPLY_PATH:-/sys/class/power_supply}"
 
 usage() {
-  echo "Usage: omarchy-battery-limit [status [--shell]|on|off|once|toggle]" >&2
+  echo "Usage: omarchy-battery-limit [status [--shell]|on|smart|off|once|toggle]" >&2
   exit 2
 }
 
@@ -49,13 +51,54 @@ for path in "${battery_paths[@]}"; do
   supported_batteries+=("$path")
 done
 
+read_saved_mode() {
+  if [[ -r $mode_file ]]; then
+    local val
+    val=$(<"$mode_file")
+    printf '%s\n' "${val%%$'\n'*}"
+  fi
+}
+
+write_saved_mode() {
+  mkdir -p "$state_dir"
+  printf '%s\n' "$1" >"$mode_file"
+}
+
+read_once_fields() {
+  once_epoch="" once_reason="" once_window=""
+  [[ -r $once_file ]] || return 1
+  local line="" rest
+  IFS= read -r line <"$once_file" || [[ -n $line ]] || return 1
+  rest=$line
+  once_epoch=${rest%%$'\t'*}
+  if [[ $rest == *$'\t'* ]]; then rest=${rest#*$'\t'}; else rest=""; fi
+  once_reason=${rest%%$'\t'*}
+  if [[ $rest == *$'\t'* ]]; then rest=${rest#*$'\t'}; else rest=""; fi
+  once_window=${rest%%$'\t'*}
+  [[ -n $once_reason ]] || once_reason="manual"
+  return 0
+}
+
+read_once_reason() {
+  local once_epoch="" once_reason="" once_window=""
+  if read_once_fields; then
+    printf '%s\n' "$once_reason"
+  fi
+}
+
+smart_cmd() {
+  if command -v omarchy-battery-smart >/dev/null 2>&1; then
+    omarchy-battery-smart "$@" >/dev/null 2>&1 || true
+  fi
+}
+
 effective_state() {
   if (( ${#supported_batteries[@]} == 0 )); then
     printf 'unsupported\n'
     return 0
   fi
 
-  local enabled_count=0 path enabled native sysfs_end
+  local enabled_count=0 path enabled native sysfs_end saved_mode once_reason
   for path in "${supported_batteries[@]}"; do
     enabled=$(upower_prop "$path" ChargeThresholdEnabled || echo "false")
     if [[ $enabled == "true" ]]; then
@@ -71,12 +114,22 @@ effective_state() {
     fi
   done
 
+  saved_mode=$(read_saved_mode)
   if (( enabled_count == ${#supported_batteries[@]} )); then
-    printf 'on\n'
+    if [[ $saved_mode == "smart" ]]; then
+      printf 'smart\n'
+    else
+      printf 'on\n'
+    fi
   elif (( enabled_count > 0 )); then
     printf 'mixed\n'
   elif [[ -f $once_file ]]; then
-    printf 'once\n'
+    once_reason=$(read_once_reason)
+    if [[ $once_reason == "smart" ]]; then
+      printf 'smart-topup\n'
+    else
+      printf 'once\n'
+    fi
   else
     printf 'off\n'
   fi
@@ -130,28 +183,74 @@ case "$action" in
     ;;
   on)
     apply_threshold true
+    write_saved_mode "on"
     rm -f "$once_file"
+    smart_cmd disarm
+    notify_shell
+    ;;
+  smart)
+    apply_threshold true
+    if read_once_fields; then
+      if [[ $once_reason == "smart" && -n $once_window ]]; then
+        smart_cmd complete-window "$once_window"
+      fi
+    fi
+    write_saved_mode "smart"
+    rm -f "$once_file"
+    smart_cmd sync
     notify_shell
     ;;
   off)
     apply_threshold false
+    write_saved_mode "off"
     rm -f "$once_file"
+    smart_cmd disarm
     notify_shell
     ;;
   once)
+    prev_mode=$(read_saved_mode)
     apply_threshold false
+    if [[ $prev_mode != "smart" ]]; then
+      write_saved_mode "on"
+    fi
     mkdir -p "$state_dir"
-    printf '%s\n' "$(date +%s)" >"$once_file"
+    printf '%s\tmanual\n' "$(date +%s)" >"$once_file"
+    smart_cmd disarm
+    notify_shell
+    ;;
+  rearm)
+    prev_mode=$(read_saved_mode)
+    apply_threshold true
+    if read_once_fields; then
+      if [[ $once_reason == "smart" && -n $once_window ]]; then
+        smart_cmd complete-window "$once_window"
+      fi
+    fi
+    rm -f "$once_file"
+    if [[ $prev_mode == "smart" ]]; then
+      smart_cmd sync
+    else
+      write_saved_mode "on"
+      smart_cmd disarm
+    fi
+    notify_shell
+    ;;
+  smart-lift)
+    apply_threshold false
     notify_shell
     ;;
   toggle)
     cur=$(effective_state)
-    if [[ $cur == "on" || $cur == "once" ]]; then
+    if [[ $cur == "on" || $cur == "smart" || $cur == "once" || $cur == "smart-topup" ]]; then
       apply_threshold false
+      write_saved_mode "off"
       rm -f "$once_file"
+      smart_cmd disarm
     else
       apply_threshold true
+      write_saved_mode "on"
       rm -f "$once_file"
+      smart_cmd disarm
     fi
     notify_shell
     ;;

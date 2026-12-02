@@ -1,0 +1,5 @@
+# Smart battery charging wakes a suspended laptop plugged in overnight so the
+# embedded controller can finish charging from 80% to 100% before unplugging.
+# Only arming a numeric Unix timestamp or clearing the timer is permitted;
+# triggering is root-only via the scheduled systemd timer.
+%wheel ALL=(root) NOPASSWD: /usr/bin/omarchy-battery-smart-wake ^arm [0-9]{10,12}$, /usr/bin/omarchy-battery-smart-wake clear

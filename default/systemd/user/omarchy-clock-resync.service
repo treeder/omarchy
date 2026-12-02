@@ -9,3 +9,4 @@ ConditionEnvironment=WAYLAND_DISPLAY
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/omarchy-shell -q omarchy.clock resync
+ExecStart=-/usr/bin/omarchy-shell -q battery syncSmartCharge

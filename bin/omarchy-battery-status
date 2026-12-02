@@ -236,23 +236,46 @@ if [[ $shell_output == "true" ]]; then
   fi
   printf 'limit_supported\t%s\n' "$limit_supported"
 
+  saved_limit_mode=""
+  if [[ -r $battery_state_dir/mode ]]; then
+    saved_limit_mode=$(<"$battery_state_dir/mode")
+    saved_limit_mode=${saved_limit_mode%%$'\n'*}
+  fi
+
+  once_reason=""
+  if [[ -r $battery_state_dir/top-up-once ]]; then
+    IFS=$'\t' read -r _ once_reason _ <"$battery_state_dir/top-up-once" || true
+    [[ -n $once_reason ]] || once_reason="manual"
+  fi
+
   if (( limit_supported == 1 )); then
     limit_mode="threshold"
     if [[ $upower_threshold_supported == "yes" && ! -r $battery_path/charge_control_end_threshold && -z $upower_threshold_end ]]; then
       limit_mode="firmware"
     fi
 
-    limit_state="off"
+    hw_limit_enabled=false
     if [[ $upower_threshold_enabled == "yes" ]] || { [[ -n $threshold_end ]] && (( threshold_end < 100 )); }; then
-      limit_state="on"
+      hw_limit_enabled=true
     elif [[ $limit_mode == "firmware" ]] && command -v busctl >/dev/null 2>&1; then
       if [[ $(busctl get-property org.freedesktop.UPower "$battery" org.freedesktop.UPower.Device ChargeThresholdEnabled 2>/dev/null || true) == "b true" ]]; then
+        hw_limit_enabled=true
+      fi
+    fi
+
+    limit_state="off"
+    if [[ $hw_limit_enabled == "true" ]]; then
+      if [[ $saved_limit_mode == "smart" ]]; then
+        limit_state="smart"
+      else
         limit_state="on"
-      elif [[ -f $battery_state_dir/top-up-once ]]; then
-        limit_state="once"
       fi
     elif [[ -f $battery_state_dir/top-up-once ]]; then
-      limit_state="once"
+      if [[ $once_reason == "smart" ]]; then
+        limit_state="smart-topup"
+      else
+        limit_state="once"
+      fi
     fi
 
     limit_end=$upower_threshold_end
@@ -263,8 +286,29 @@ if [[ $shell_output == "true" ]]; then
 
     printf 'limit_state\t%s\n' "$limit_state"
     printf 'limit_mode\t%s\n' "$limit_mode"
+    [[ -n $saved_limit_mode ]] && printf 'limit_mode_pref\t%s\n' "$saved_limit_mode"
     [[ -n $limit_end ]] && printf 'limit_end\t%s\n' "$limit_end"
     [[ -n $upower_threshold_start ]] && printf 'limit_start\t%s\n' "$upower_threshold_start"
+
+    if [[ $saved_limit_mode == "smart" && -r $battery_state_dir/smart-schedule ]]; then
+      sm_status="" sm_source="" sm_target="" sm_start="" sm_samples="" sm_required=""
+      while IFS=$'\t' read -r key val; do
+        case "$key" in
+          status) sm_status=$val ;;
+          source) sm_source=$val ;;
+          target_time) sm_target=$val ;;
+          start_time) sm_start=$val ;;
+          samples) sm_samples=$val ;;
+          required) sm_required=$val ;;
+        esac
+      done <"$battery_state_dir/smart-schedule"
+      [[ -n $sm_status ]] && printf 'smart_status\t%s\n' "$sm_status"
+      [[ -n $sm_source ]] && printf 'smart_source\t%s\n' "$sm_source"
+      [[ -n $sm_target ]] && printf 'smart_target_time\t%s\n' "$sm_target"
+      [[ -n $sm_start ]] && printf 'smart_start_time\t%s\n' "$sm_start"
+      [[ -n $sm_samples ]] && printf 'smart_samples\t%s\n' "$sm_samples"
+      [[ -n $sm_required ]] && printf 'smart_required\t%s\n' "$sm_required"
+    fi
   fi
 
   # Last sleep drain telemetry written by /usr/lib/systemd/system-sleep/omarchy-sleep-stats.
@@ -321,7 +365,29 @@ if [[ $charge_holding == "true" ]]; then
     threshold_label="$(omarchy-i18n --number "$threshold_end")%"
   fi
 
-  parts+=("$(omarchy-i18n battery.holdingAt "$threshold_label")")
+  smart_target_label=""
+  if [[ -r $battery_state_dir/mode && $(<"$battery_state_dir/mode") == "smart" && -r $battery_state_dir/smart-schedule ]]; then
+    sm_line_status="" sm_line_target=""
+    while IFS=$'\t' read -r key val; do
+      case "$key" in
+        status) sm_line_status=$val ;;
+        target_time) sm_line_target=$val ;;
+      esac
+    done <"$battery_state_dir/smart-schedule"
+    if [[ $sm_line_status == "scheduled" && -n $sm_line_target ]]; then
+      if [[ $sm_line_target =~ ^[0-9]{2}:[0-9]{2}$ ]]; then
+        smart_target_label="$(omarchy-i18n --number "${sm_line_target%%:*}"):$(omarchy-i18n --number "${sm_line_target##*:}")"
+      else
+        smart_target_label=$sm_line_target
+      fi
+    fi
+  fi
+
+  if [[ -n $smart_target_label ]]; then
+    parts+=("$(omarchy-i18n battery.holdingUntil "$threshold_label" "$smart_target_label")")
+  else
+    parts+=("$(omarchy-i18n battery.holdingAt "$threshold_label")")
+  fi
 elif [[ $battery_full == "true" ]]; then
   parts+=("$(omarchy-i18n battery.fullyCharged)")
 elif [[ -n $time_remaining && $state == "charging" ]]; then

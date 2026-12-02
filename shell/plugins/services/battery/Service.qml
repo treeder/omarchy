@@ -30,7 +30,11 @@ Item {
     return stateHome + "/omarchy/battery"
   }
   readonly property string topUpOncePath: stateDir + "/top-up-once"
-  readonly property bool topUpOnce: topUpOnceFile.text.trim().length > 0
+  readonly property var topUpState: BatteryModel.parseTopUpState(topUpOnceFile.text)
+  readonly property bool topUpOnce: topUpState.active
+  property var smartEventQueue: []
+  property string activeSmartAction: ""
+  property bool pendingChargeLimitRearm: false
   onTopUpOnceChanged: if (topUpOnce) checkTopUpOnceRearm()
 
   PersistentProperties {
@@ -131,16 +135,58 @@ Item {
     checkTopUpOnceRearm()
   }
 
-  function rearmChargeLimit() {
+  function enqueueSmartCommand(args) {
+    if (batteryPercentage() < 0) return false
+    smartEventQueue = smartEventQueue.concat([args])
+    if (!smartChargeProcess.running) runNextSmartCommand()
+    return true
+  }
+
+  function runNextSmartCommand() {
+    if (smartEventQueue.length === 0 || smartChargeProcess.running) return
+    var next = smartEventQueue[0]
+    smartEventQueue = smartEventQueue.slice(1)
+    activeSmartAction = next.length > 0 ? String(next[0]) : ""
+    smartChargeProcess.command = ["omarchy-battery-smart"].concat(next)
+    smartChargeProcess.running = true
+  }
+
+  function syncSmartCharge() {
+    enqueueSmartCommand(["sync"])
+  }
+
+  function startChargeLimitRearm() {
     if (chargeLimitProcess.running) return
-    chargeLimitProcess.command = ["omarchy-battery-limit", "on"]
+    chargeLimitProcess.command = ["omarchy-battery-limit", "rearm"]
     chargeLimitProcess.running = true
+  }
+
+  function rearmChargeLimit(reachedFull) {
+    if (chargeLimitProcess.running || pendingChargeLimitRearm) return
+    if (reachedFull && topUpState.active && topUpState.startedAt > 0 && topUpState.startPct >= 0) {
+      var duration = Math.floor(Date.now() / 1000) - topUpState.startedAt
+      var endPct = batteryPercentage()
+      if (duration > 0 && endPct >= 0) {
+        pendingChargeLimitRearm = true
+        if (enqueueSmartCommand(["record-charge-duration", String(duration), String(topUpState.startPct), String(endPct)])) {
+          return
+        }
+        pendingChargeLimitRearm = false
+      }
+    }
+    startChargeLimitRearm()
   }
 
   function checkTopUpOnceRearm() {
     if (!topUpOnce) return
-    if (BatteryModel.shouldRearmChargeLimit(topUpOnce, UPower.displayDevice, UPower.onBattery, UPower.onBattery, UPowerDeviceState.FullyCharged))
-      rearmChargeLimit()
+    var nowSec = Math.floor(Date.now() / 1000)
+    if (BatteryModel.shouldRearmChargeLimit(topUpState, UPower.displayDevice, UPower.onBattery, UPower.onBattery, UPowerDeviceState.FullyCharged, nowSec, topUpState.targetEpoch)) {
+      var reachedFull = !UPower.onBattery && (
+        (UPower.displayDevice && UPower.displayDevice.state === UPowerDeviceState.FullyCharged)
+        || batteryPercentage() >= 100
+      )
+      rearmChargeLimit(reachedFull)
+    }
   }
 
   function profileName(profile) {
@@ -158,13 +204,35 @@ Item {
     onExited: root.refreshChargeLimit()
   }
 
-  // Wait briefly on unplug before re-arming a one-time top-up so USB-C PD
-  // power-role renegotiation glitches don't cancel a charge early.
+  Process {
+    id: smartChargeProcess
+    onExited: {
+      var completedAction = root.activeSmartAction
+      root.activeSmartAction = ""
+      if (root.smartEventQueue.length > 0) {
+        Qt.callLater(root.runNextSmartCommand)
+      } else if (root.pendingChargeLimitRearm) {
+        root.pendingChargeLimitRearm = false
+        Qt.callLater(root.startChargeLimitRearm)
+      }
+      if (completedAction === "sync") root.chargeLimitSignals++
+    }
+  }
+
+  // Wait briefly on unplug before re-arming a top-up or recording an unplug so
+  // USB-C PD power-role renegotiation glitches don't pollute history or cancel
+  // an active charge early.
   Timer {
     id: topUpRearmDebounce
     interval: 2000
     onTriggered: {
-      if (root.topUpOnce && UPower.onBattery) root.rearmChargeLimit()
+      if (!UPower.onBattery) return
+      var needRearm = root.topUpOnce && !chargeLimitProcess.running && !root.pendingChargeLimitRearm
+      if (needRearm) root.pendingChargeLimitRearm = true
+      if (!root.enqueueSmartCommand(["record-unplug"]) && needRearm) {
+        root.pendingChargeLimitRearm = false
+        root.startChargeLimitRearm()
+      }
     }
   }
 
@@ -208,6 +276,7 @@ Item {
     function refreshPowerProfile(): void { root.refreshPowerProfile() }
     function refreshChargeLimit(): void { root.refreshChargeLimit() }
     function screen(state: string): void { root.setScreenOn(state !== "off") }
+    function syncSmartCharge(): void { root.syncSmartCharge() }
   }
 
   Timer {
@@ -230,12 +299,12 @@ Item {
       root.checkBattery()
       root.applyPowerProfile()
       root.refreshPowerProfile()
-      if (root.topUpOnce) {
-        if (!wasOnBattery && UPower.onBattery) topUpRearmDebounce.restart()
-        else if (!UPower.onBattery) {
-          topUpRearmDebounce.stop()
-          root.checkTopUpOnceRearm()
-        }
+      if (!wasOnBattery && UPower.onBattery) {
+        topUpRearmDebounce.restart()
+      } else if (!UPower.onBattery) {
+        topUpRearmDebounce.stop()
+        if (wasOnBattery) root.enqueueSmartCommand(["record-plug"])
+        if (root.topUpOnce) root.checkTopUpOnceRearm()
       }
     }
   }
@@ -252,6 +321,7 @@ Item {
   Component.onCompleted: {
     root.refreshPowerProfile()
     root.checkTopUpOnceRearm()
+    root.syncSmartCharge()
   }
 
   Component.onDestruction: root.recordUsage(true)

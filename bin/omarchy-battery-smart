@@ -1,0 +1,1002 @@
+#!/bin/bash
+
+# omarchy:summary=Manage adaptive smart battery charging schedule and learned routine
+# omarchy:subcommand=status [--shell] — Show smart charging state, learned pattern, and next top-up
+# omarchy:subcommand=target [day|weekdays|weekends] <HH:MM|auto|off> — Override or clear target unplug time
+# omarchy:subcommand=history — Show recent recorded unplug sessions and prediction summary
+# omarchy:subcommand=sync — Recompute prediction and arm or disarm smart charge timers
+# omarchy:subcommand=reset — Clear learned unplug history while keeping manual target overrides
+# omarchy:examples=omarchy battery smart status | omarchy battery smart target 08:00 | omarchy battery smart target weekdays 07:30 | omarchy battery smart target weekends 10:30 | omarchy battery smart target auto
+
+set -euo pipefail
+
+state_dir="${OMARCHY_BATTERY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/battery}"
+config_file="${OMARCHY_BATTERY_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/battery-smart.conf}"
+power_supply_path="${OMARCHY_POWER_SUPPLY_PATH:-/sys/class/power_supply}"
+wake_run_dir="${OMARCHY_SMART_WAKE_RUN_DIR:-/run/omarchy}"
+wake_helper="${OMARCHY_SMART_WAKE_HELPER:-/usr/bin/omarchy-battery-smart-wake}"
+
+mode_file="$state_dir/mode"
+once_file="$state_dir/top-up-once"
+history_file="$state_dir/smart-history.tsv"
+schedule_file="$state_dir/smart-schedule"
+pending_file="$state_dir/smart-pending-unplug"
+plugged_since_file="$state_dir/smart-plugged-since"
+stay_cursor_file="$state_dir/smart-stay-cursor"
+charge_rate_file="$state_dir/smart-charge-rate"
+completed_file="$state_dir/smart-last-completed"
+wake_handled_file="$state_dir/smart-last-wake-handled"
+wake_epoch_file="$wake_run_dir/battery-smart-wake.epoch"
+wake_triggered_file="$wake_run_dir/battery-smart-triggered"
+wake_sleeping_file="$wake_run_dir/battery-smart-sleeping"
+wake_woke_file="$wake_run_dir/battery-smart-woke-from-sleep"
+
+min_plugged_seconds=7200
+min_off_ac_seconds=900
+min_drain_pct=5
+stay_threshold_seconds=86400
+overstay_seconds=7200
+default_charge_minutes=50
+charge_buffer_minutes=10
+min_lead_minutes=45
+max_lead_minutes=100
+max_schedule_horizon_seconds=86400
+required_group_samples=4
+required_day_samples=3
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$script_dir/omarchy-battery-smart-functions"
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: omarchy-battery-smart <command> [args...]
+  status [--shell]
+  target [daily|weekdays|weekends|mon..sun] <HH:MM|auto|off>
+  history
+  sync
+  reset
+USAGE
+  exit 2
+}
+
+notify_shell() {
+  if [[ ${OMARCHY_SMART_SKIP_SHELL:-0} != "1" ]]; then
+    omarchy-shell -q battery refreshChargeLimit >/dev/null 2>&1 || true
+  fi
+}
+
+wake_in_progress() {
+  if [[ -e $wake_sleeping_file ]]; then
+    return 0
+  fi
+  if [[ -r $wake_woke_file ]]; then
+    local woke_epoch now
+    woke_epoch=$(<"$wake_woke_file")
+    now=$(now_epoch)
+    if [[ $woke_epoch =~ ^[0-9]+$ ]] && (( now >= woke_epoch - 5 && now - woke_epoch <= 90 )); then
+      return 0
+    fi
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet omarchy-battery-smart-wake.service 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+wake_state_present() {
+  if [[ -e $wake_epoch_file || -e $wake_triggered_file || -e $wake_woke_file ]]; then
+    return 0
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet omarchy-battery-smart-wake.timer 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+clear_wake_timer() {
+  if [[ ${OMARCHY_SMART_SKIP_TIMERS:-0} == "1" ]]; then
+    return 0
+  fi
+
+  # Defer clearing while the root RTC wake helper is actively lifting the cap
+  # or deciding whether to re-suspend a closed laptop.
+  if wake_in_progress; then
+    return 0
+  fi
+
+  if wake_state_present && [[ -x $wake_helper ]] && command -v sudo >/dev/null 2>&1; then
+    sudo -n "$wake_helper" clear >/dev/null 2>&1 || true
+  fi
+}
+
+disarm_timers() {
+  if [[ ${OMARCHY_SMART_SKIP_TIMERS:-0} == "1" ]]; then
+    return 0
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    local unit
+    for unit in omarchy-battery-smart-topup omarchy-battery-smart-overstay; do
+      if systemctl --user is-active --quiet "${unit}.timer" 2>/dev/null; then
+        systemctl --user stop "${unit}.timer" >/dev/null 2>&1 || true
+      fi
+      if systemctl --user is-failed --quiet "${unit}.timer" "${unit}.service" 2>/dev/null; then
+        systemctl --user reset-failed "${unit}.timer" "${unit}.service" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+
+  clear_wake_timer
+}
+
+arm_user_timer() {
+  local unit=$1 target_epoch=$2
+  shift 2
+
+  if [[ ${OMARCHY_SMART_SKIP_TIMERS:-0} == "1" ]]; then
+    return 0
+  fi
+  command -v systemd-run >/dev/null 2>&1 || return 0
+
+  systemd-run --user \
+    --unit="$unit" \
+    --on-calendar="@${target_epoch}" \
+    --timer-property=AccuracySec=1min \
+    --timer-property=Persistent=false \
+    --replace --quiet \
+    "$@" >/dev/null 2>&1 || true
+}
+
+arm_wake_timer() {
+  local start_epoch=$1
+
+  if [[ ${OMARCHY_SMART_SKIP_TIMERS:-0} == "1" ]]; then
+    return 0
+  fi
+
+  if [[ -r $wake_epoch_file && $(<"$wake_epoch_file") == "$start_epoch" ]] \
+    && command -v systemctl >/dev/null 2>&1 \
+    && systemctl is-active --quiet omarchy-battery-smart-wake.timer 2>/dev/null; then
+    return 0
+  fi
+
+  if [[ -x $wake_helper ]] && command -v sudo >/dev/null 2>&1; then
+    sudo -n "$wake_helper" arm "$start_epoch" >/dev/null 2>&1 || true
+  fi
+}
+
+write_schedule_state() {
+  local status=$1 source=$2 target_epoch=$3 target_time=$4 start_epoch=$5 start_time=$6 window_id=$7 samples=$8 required=$9
+  atomic_write "$schedule_file" <<EOF
+status	$status
+source	$source
+target_epoch	$target_epoch
+target_time	$target_time
+start_epoch	$start_epoch
+start_time	$start_time
+window_id	$window_id
+samples	$samples
+required	$required
+EOF
+}
+
+read_last_completed() {
+  if [[ -r $completed_file ]]; then
+    local val
+    val=$(<"$completed_file")
+    printf '%s\n' "${val%%$'\n'*}"
+  fi
+}
+
+mark_window_completed() {
+  local window_id=$1
+  [[ -n $window_id ]] || return 0
+  printf '%s\n' "$window_id" | atomic_write "$completed_file"
+}
+
+read_last_wake_handled() {
+  if [[ -r $wake_handled_file ]]; then
+    local val
+    val=$(<"$wake_handled_file")
+    printf '%s\n' "${val%%$'\n'*}"
+  fi
+}
+
+mark_wake_handled() {
+  local trig_epoch=$1
+  [[ -n $trig_epoch ]] || return 0
+  printf '%s\n' "$trig_epoch" | atomic_write "$wake_handled_file"
+}
+
+trigger_topup() {
+  local window_id=${1:-}
+  local started_epoch=${2:-}
+  local now
+  now=$(now_epoch)
+
+  if [[ $(read_mode) != "smart" ]]; then
+    return 0
+  fi
+  if [[ $(read_ac_online) != "1" ]]; then
+    return 0
+  fi
+
+  local s_target_epoch="" s_target_time="" s_source="learned" s_start_epoch="" s_start_time="" s_samples="0" s_required="$required_group_samples"
+  if [[ -r $schedule_file ]]; then
+    local k v
+    while IFS=$'\t' read -r k v; do
+      case "$k" in
+        source) s_source=$v ;;
+        target_epoch) s_target_epoch=$v ;;
+        target_time) s_target_time=$v ;;
+        start_epoch) s_start_epoch=$v ;;
+        start_time) s_start_time=$v ;;
+        window_id) [[ -n $window_id ]] || window_id=$v ;;
+        samples) s_samples=$v ;;
+        required) s_required=$v ;;
+      esac
+    done <"$schedule_file"
+  fi
+
+  local completed
+  completed=$(read_last_completed)
+  if [[ -n $window_id && $window_id == "$completed" ]]; then
+    return 0
+  fi
+
+  if [[ ${OMARCHY_SMART_SKIP_LIMIT_APPLY:-0} != "1" ]]; then
+    if ! omarchy-battery-limit smart-lift >/dev/null 2>&1; then
+      local lift_retry_delay="${OMARCHY_SMART_LIFT_RETRY_DELAY:-2}"
+      if [[ $lift_retry_delay =~ ^[0-9]+$ ]] && (( lift_retry_delay > 0 )); then
+        sleep "$lift_retry_delay"
+      fi
+      if ! omarchy-battery-limit smart-lift >/dev/null 2>&1; then
+        return 1
+      fi
+    fi
+  fi
+
+  local pct
+  pct=$(read_battery_pct)
+  [[ $started_epoch =~ ^[0-9]+$ ]] || started_epoch=$now
+  mkdir -p "$state_dir"
+  printf '%s\tsmart\t%s\t%s\t%s\n' "$started_epoch" "$window_id" "${s_target_epoch:-}" "$pct" | atomic_write "$once_file"
+  write_schedule_state "topping_up" "$s_source" "${s_target_epoch:-}" "${s_target_time:-}" "${s_start_epoch:-$started_epoch}" "${s_start_time:-}" "$window_id" "$s_samples" "$s_required"
+
+  disarm_timers
+
+  if [[ $s_target_epoch =~ ^[0-9]+$ ]]; then
+    local overstay_epoch=$(( s_target_epoch + overstay_seconds ))
+    if (( overstay_epoch > now )); then
+      arm_user_timer "omarchy-battery-smart-overstay" "$overstay_epoch" \
+        "$(command -v omarchy-battery-smart || printf '%s' "$0")" overstay-rearm "$window_id"
+    fi
+  fi
+
+  notify_shell
+}
+
+# Pure schedule resolution for a given timestamp: no file writes, timers, or
+# hardware changes. Used by both read-only `status` and `sync`.
+compute_schedule_for_now() {
+  local now=$1 mode=$2
+
+  if [[ $mode != "smart" ]]; then
+    printf 'status\tdisabled\n'
+    printf 'samples\t0\n'
+    printf 'required\t%s\n' "$required_group_samples"
+    return 0
+  fi
+
+  local once_epoch="" once_reason="" once_window="" once_target="" once_start_pct=""
+  if read_once_file; then
+    if [[ $once_reason == "smart" ]]; then
+      local s_source="learned" s_target_time="" s_start_epoch="$once_epoch" s_start_time="" s_samples="0" s_required="$required_group_samples"
+      if [[ -r $schedule_file ]]; then
+        local k v
+        while IFS=$'\t' read -r k v; do
+          case "$k" in
+            source) s_source=$v ;;
+            target_epoch) [[ -n $once_target ]] || once_target=$v ;;
+            target_time) s_target_time=$v ;;
+            start_epoch) [[ -n $v ]] && s_start_epoch=$v ;;
+            start_time) s_start_time=$v ;;
+            window_id) [[ -n $once_window ]] || once_window=$v ;;
+            samples) s_samples=$v ;;
+            required) s_required=$v ;;
+          esac
+        done <"$schedule_file"
+      fi
+      printf 'status\ttopping_up\n'
+      printf 'source\t%s\n' "$s_source"
+      printf 'target_epoch\t%s\n' "$once_target"
+      printf 'target_time\t%s\n' "$s_target_time"
+      printf 'start_epoch\t%s\n' "$s_start_epoch"
+      printf 'start_time\t%s\n' "$s_start_time"
+      printf 'window_id\t%s\n' "$once_window"
+      printf 'samples\t%s\n' "$s_samples"
+      printf 'required\t%s\n' "$s_required"
+      return 0
+    fi
+  fi
+
+  local lead_min completed
+  lead_min=$(read_lead_minutes)
+  completed=$(read_last_completed)
+
+  local today_date day_date dow pred_raw offset
+  today_date=$(date -d "@$now" +%Y-%m-%d)
+
+  local chosen_status="" chosen_source="" chosen_target_epoch="" chosen_target_time=""
+  local chosen_start_epoch="" chosen_start_time="" chosen_window=""
+  local chosen_samples="0" chosen_required="$required_group_samples"
+  local fallback_status="" fallback_source="" fallback_samples="0" fallback_required="$required_group_samples"
+  local next_future_start="" saw_scheduled=false
+
+  for offset in 0 1 2 3 4 5 6; do
+    if (( offset == 0 )); then
+      day_date=$today_date
+    else
+      day_date=$(date -d "$today_date 12:00:00 $offset days" +%Y-%m-%d)
+    fi
+    dow=$(date -d "$day_date 12:00:00" +%w)
+    pred_raw=$(predict_for_dow "$now" "$dow")
+
+    local p_status="" p_source="" p_target_time="" p_samples="0" p_required="$required_group_samples"
+    local k v
+    while IFS=$'\t' read -r k v; do
+      case "$k" in
+        status) p_status=$v ;;
+        source) p_source=$v ;;
+        target_time) p_target_time=$v ;;
+        samples) p_samples=$v ;;
+        required) p_required=$v ;;
+      esac
+    done <<<"$pred_raw"
+
+    if (( offset <= 1 )) && [[ -z $fallback_status && $p_status != "scheduled" ]]; then
+      fallback_status=$p_status
+      fallback_source=$p_source
+      fallback_samples=$p_samples
+      fallback_required=$p_required
+    fi
+
+    if [[ $p_status == "scheduled" && -n $p_target_time ]]; then
+      if (( offset <= 1 )); then
+        saw_scheduled=true
+      fi
+      local t_epoch s_epoch s_time wid
+      t_epoch=$(resolve_local_epoch "$day_date" "$p_target_time") || continue
+      wid="${day_date}T${p_target_time}"
+      if [[ $wid == "$completed" ]]; then
+        continue
+      fi
+      if (( now > t_epoch + 900 )); then
+        continue
+      fi
+      s_epoch=$(( t_epoch - lead_min * 60 ))
+      if (( s_epoch > now + max_schedule_horizon_seconds )); then
+        if [[ -z $next_future_start ]]; then
+          next_future_start=$s_epoch
+        fi
+        if (( offset >= 1 )); then
+          break
+        fi
+        continue
+      fi
+      s_time=$(date -d "@$s_epoch" +%H:%M)
+      chosen_status="scheduled"
+      chosen_source=$p_source
+      chosen_target_epoch=$t_epoch
+      chosen_target_time=$p_target_time
+      chosen_start_epoch=$s_epoch
+      chosen_start_time=$s_time
+      chosen_window=$wid
+      chosen_samples=$p_samples
+      chosen_required=$p_required
+      break
+    fi
+  done
+
+  if [[ $chosen_status == "scheduled" ]]; then
+    printf 'status\t%s\n' "$chosen_status"
+    printf 'source\t%s\n' "$chosen_source"
+    printf 'target_epoch\t%s\n' "$chosen_target_epoch"
+    printf 'target_time\t%s\n' "$chosen_target_time"
+    printf 'start_epoch\t%s\n' "$chosen_start_epoch"
+    printf 'start_time\t%s\n' "$chosen_start_time"
+    printf 'window_id\t%s\n' "$chosen_window"
+    printf 'samples\t%s\n' "$chosen_samples"
+    printf 'required\t%s\n' "$chosen_required"
+  else
+    local final_status="${fallback_status:-}"
+    if [[ -z $final_status ]]; then
+      if [[ $saw_scheduled == "true" ]]; then
+        final_status="completed"
+      else
+        final_status="learning"
+      fi
+    fi
+    printf 'status\t%s\n' "$final_status"
+    printf 'source\t%s\n' "${fallback_source:-learned}"
+    printf 'target_epoch\t\n'
+    printf 'target_time\t\n'
+    printf 'start_epoch\t\n'
+    printf 'start_time\t\n'
+    printf 'window_id\t\n'
+    printf 'samples\t%s\n' "$fallback_samples"
+    printf 'required\t%s\n' "$fallback_required"
+    if [[ -n $next_future_start ]]; then
+      printf 'next_future_start\t%s\n' "$next_future_start"
+    fi
+  fi
+}
+
+sync_schedule() {
+  local now mode ac_online
+  now=$(now_epoch)
+  mode=$(read_mode)
+  ac_online=$(read_ac_online)
+
+  if [[ $mode != "smart" ]]; then
+    disarm_timers
+    if [[ -f $schedule_file ]]; then
+      write_schedule_state "disabled" "" "" "" "" "" "" "0" "$required_group_samples"
+    fi
+    return 0
+  fi
+
+  # Reconcile if the root RTC wake helper lifted the cap while locked/asleep.
+  if [[ -r $wake_triggered_file ]]; then
+    local trig_epoch handled_epoch
+    trig_epoch=$(<"$wake_triggered_file")
+    trig_epoch=${trig_epoch%%$'\n'*}
+    handled_epoch=$(read_last_wake_handled)
+    if [[ $trig_epoch =~ ^[0-9]+$ && $trig_epoch != "$handled_epoch" ]]; then
+      if [[ -f $once_file ]]; then
+        mark_wake_handled "$trig_epoch"
+        clear_wake_timer
+      else
+        local w_window="" w_target="" k v
+        if [[ -r $schedule_file ]]; then
+          while IFS=$'\t' read -r k v; do
+            case "$k" in
+              window_id) w_window=$v ;;
+              target_epoch) w_target=$v ;;
+            esac
+          done <"$schedule_file"
+        fi
+
+        local completed
+        completed=$(read_last_completed)
+        if [[ -n $w_window && $w_window == "$completed" ]]; then
+          mark_wake_handled "$trig_epoch"
+          clear_wake_timer
+        else
+          local deadline=$(( trig_epoch + 10800 ))
+          if [[ $w_target =~ ^[0-9]+$ ]]; then
+            deadline=$(( w_target + overstay_seconds ))
+          fi
+          local pct
+          pct=$(read_battery_pct)
+          if [[ $ac_online != "1" ]] || (( now >= deadline )) || (( pct >= 100 )); then
+            # Mark handled before invoking rearm (which recursively calls sync)
+            # and roll back on failure so the next sync retries re-arming.
+            mark_wake_handled "$trig_epoch"
+            mark_window_completed "$w_window"
+            if [[ ${OMARCHY_SMART_SKIP_LIMIT_APPLY:-0} != "1" ]]; then
+              if omarchy-battery-limit rearm >/dev/null 2>&1; then
+                clear_wake_timer
+                return 0
+              fi
+              if [[ -n $handled_epoch ]]; then
+                mark_wake_handled "$handled_epoch"
+              else
+                rm -f "$wake_handled_file"
+              fi
+              if [[ -n $completed ]]; then
+                mark_window_completed "$completed"
+              else
+                rm -f "$completed_file"
+              fi
+              return 1
+            fi
+            clear_wake_timer
+          else
+            if trigger_topup "$w_window" "$trig_epoch"; then
+              mark_wake_handled "$trig_epoch"
+              clear_wake_timer
+            fi
+            return 0
+          fi
+        fi
+      fi
+    elif [[ $trig_epoch =~ ^[0-9]+$ ]]; then
+      clear_wake_timer
+    fi
+  fi
+
+  local once_epoch="" once_reason="" once_window="" once_target="" once_start_pct=""
+  if read_once_file; then
+    if [[ $once_reason == "smart" ]]; then
+      local should_rearm=false
+      if [[ $ac_online != "1" ]]; then
+        should_rearm=true
+      elif [[ $once_target =~ ^[0-9]+$ ]] && (( now >= once_target + overstay_seconds )); then
+        should_rearm=true
+      else
+        local pct
+        pct=$(read_battery_pct)
+        if (( pct >= 100 )); then
+          should_rearm=true
+        fi
+      fi
+      if [[ $should_rearm == "true" ]]; then
+        mark_window_completed "$once_window"
+        if [[ ${OMARCHY_SMART_SKIP_LIMIT_APPLY:-0} != "1" ]]; then
+          omarchy-battery-limit rearm >/dev/null 2>&1 || true
+        else
+          rm -f "$once_file"
+        fi
+        return 0
+      fi
+      return 0
+    fi
+    disarm_timers
+    return 0
+  fi
+
+  local computed
+  computed=$(compute_schedule_for_now "$now" "$mode")
+
+  local chosen_status="learning" chosen_source="learned" chosen_target_epoch="" chosen_target_time=""
+  local chosen_start_epoch="" chosen_start_time="" chosen_window=""
+  local chosen_samples="0" chosen_required="$required_group_samples" next_future_start=""
+  local k v
+  while IFS=$'\t' read -r k v; do
+    case "$k" in
+      status) chosen_status=$v ;;
+      source) chosen_source=$v ;;
+      target_epoch) chosen_target_epoch=$v ;;
+      target_time) chosen_target_time=$v ;;
+      start_epoch) chosen_start_epoch=$v ;;
+      start_time) chosen_start_time=$v ;;
+      window_id) chosen_window=$v ;;
+      samples) chosen_samples=$v ;;
+      required) chosen_required=$v ;;
+      next_future_start) next_future_start=$v ;;
+    esac
+  done <<<"$computed"
+
+  write_schedule_state "$chosen_status" "$chosen_source" "$chosen_target_epoch" "$chosen_target_time" "$chosen_start_epoch" "$chosen_start_time" "$chosen_window" "$chosen_samples" "$chosen_required"
+
+  if [[ $chosen_status != "scheduled" ]]; then
+    disarm_timers
+    if [[ $ac_online == "1" && $next_future_start =~ ^[0-9]+$ ]]; then
+      local resync_epoch=$(( next_future_start - max_schedule_horizon_seconds + 300 ))
+      if (( resync_epoch < now + 300 )); then
+        resync_epoch=$(( now + 300 ))
+      fi
+      arm_user_timer "omarchy-battery-smart-topup" "$resync_epoch" \
+        "$(command -v omarchy-battery-smart || printf '%s' "$0")" sync
+    fi
+    return 0
+  fi
+
+  if [[ $ac_online == "1" ]]; then
+    if (( now >= chosen_start_epoch && now <= chosen_target_epoch + 900 )); then
+      trigger_topup "$chosen_window"
+      return 0
+    elif (( chosen_start_epoch > now )); then
+      arm_user_timer "omarchy-battery-smart-topup" "$chosen_start_epoch" \
+        "$(command -v omarchy-battery-smart || printf '%s' "$0")" trigger-topup "$chosen_window"
+      arm_wake_timer "$chosen_start_epoch"
+    fi
+  else
+    disarm_timers
+  fi
+}
+
+record_unplug() {
+  local now pct plugged_since=0 plugged_s=0 mode
+  now=$(now_epoch)
+  pct=$(read_battery_pct)
+  mode=$(read_mode)
+
+  # Flush any full 24h docked days strictly prior to the unplug window so
+  # multi-day docked runs on always-awake laptops still feed the docked ratio.
+  local stay_cursor=""
+  if [[ -r $stay_cursor_file ]]; then
+    stay_cursor=$(<"$stay_cursor_file")
+  elif [[ -r $plugged_since_file ]]; then
+    stay_cursor=$(<"$plugged_since_file")
+  fi
+  if [[ $stay_cursor =~ ^[0-9]+$ ]] && (( now - stay_cursor >= 2 * stay_threshold_seconds )); then
+    append_stay_days_since "$stay_cursor" "$(( now - stay_threshold_seconds ))" "$pct"
+  fi
+
+  if [[ -r $plugged_since_file ]]; then
+    plugged_since=$(<"$plugged_since_file")
+    if [[ $plugged_since =~ ^[0-9]+$ ]] && (( now > plugged_since )); then
+      plugged_s=$(( now - plugged_since ))
+    fi
+    rm -f "$plugged_since_file"
+  fi
+  rm -f "$stay_cursor_file"
+
+  local once_epoch="" once_reason="" once_window="" once_target="" once_start_pct=""
+  if read_once_file; then
+    if [[ $once_reason == "smart" && -n $once_window ]]; then
+      mark_window_completed "$once_window"
+    fi
+  fi
+
+  # If the root RTC wake helper lifted the hardware cap while suspended and the
+  # user unplugged before `sync` reconciled it, re-arm the hardware cap before
+  # clearing the wake marker so the battery is not left uncapped indefinitely.
+  local need_wake_rearm=false
+  if [[ $mode == "smart" && ! -f $once_file && -r $wake_triggered_file ]]; then
+    local trig_epoch handled_epoch
+    trig_epoch=$(<"$wake_triggered_file")
+    trig_epoch=${trig_epoch%%$'\n'*}
+    handled_epoch=$(read_last_wake_handled)
+    if [[ $trig_epoch =~ ^[0-9]+$ && $trig_epoch != "$handled_epoch" ]]; then
+      mark_wake_handled "$trig_epoch"
+      local w_window="" k v
+      if [[ -r $schedule_file ]]; then
+        while IFS=$'\t' read -r k v; do
+          if [[ $k == "window_id" ]]; then
+            w_window=$v
+            break
+          fi
+        done <"$schedule_file"
+      fi
+      mark_window_completed "$w_window"
+      need_wake_rearm=true
+    fi
+  fi
+
+  if [[ $mode == "smart" ]] || wake_state_present; then
+    disarm_timers
+  fi
+
+  if [[ $need_wake_rearm == "true" && ${OMARCHY_SMART_SKIP_LIMIT_APPLY:-0} != "1" ]]; then
+    omarchy-battery-limit rearm >/dev/null 2>&1 || true
+  fi
+
+  if (( plugged_s >= min_plugged_seconds )); then
+    local ldate dow hh mm mod
+    read -r ldate dow hh mm < <(date -d "@$now" '+%Y-%m-%d %w %H %M')
+    mod=$(( 10#$hh * 60 + 10#$mm ))
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$ldate" "$dow" "$mod" "$plugged_s" "$pct" | atomic_write "$pending_file"
+  fi
+}
+
+append_stay_days_since() {
+  local prev=$1 now=$2 pct=$3 count=0
+  while (( now - prev >= stay_threshold_seconds && count < 14 )); do
+    prev=$(( prev + stay_threshold_seconds ))
+    local ldate dow hh mm mod
+    read -r ldate dow hh mm < <(date -d "@$prev" '+%Y-%m-%d %w %H %M')
+    mod=$(( 10#$hh * 60 + 10#$mm ))
+    append_history_row "stay" "$prev" "$ldate" "$dow" "$mod" "$stay_threshold_seconds" "0" "$pct" "$pct"
+    count=$(( count + 1 ))
+  done
+  # Advance only the stay cursor (keep plugged_since_file at the original
+  # plug-in time so unplugging shortly after a stay check keeps full plugged_s).
+  printf '%s\n' "$prev" | atomic_write "$stay_cursor_file"
+}
+
+reconcile_pending_unplug() {
+  local now=$1 pct=$2
+  restored_plugged_since=""
+  if [[ -r $pending_file ]]; then
+    local u_epoch="" u_date="" u_dow="" u_mod="" u_plugged="" u_start_pct=""
+    IFS=$'\t' read -r u_epoch u_date u_dow u_mod u_plugged u_start_pct <"$pending_file" || true
+    rm -f "$pending_file"
+
+    if [[ $u_epoch =~ ^[0-9]+$ ]]; then
+      local off_ac_s=$(( now - u_epoch ))
+      local drain=0
+      if [[ $u_start_pct =~ ^[0-9]+$ && $pct =~ ^[0-9]+$ ]] && (( u_start_pct > pct )); then
+        drain=$(( u_start_pct - pct ))
+      fi
+      if (( off_ac_s >= min_off_ac_seconds || drain >= min_drain_pct )); then
+        append_history_row "unplug" "$u_epoch" "$u_date" "$u_dow" "$u_mod" "${u_plugged:-0}" "$off_ac_s" "${u_start_pct:-0}" "$pct"
+      elif [[ $u_plugged =~ ^[0-9]+$ ]] && (( u_epoch > u_plugged )); then
+        # Brief cable bump: preserve the original plug-in timestamp so a real
+        # unplug shortly afterward still counts as a long plugged session.
+        restored_plugged_since=$(( u_epoch - u_plugged ))
+      fi
+    fi
+  fi
+}
+
+record_plug() {
+  local now pct restored_plugged_since=""
+  now=$(now_epoch)
+  pct=$(read_battery_pct)
+
+  reconcile_pending_unplug "$now" "$pct"
+
+  if [[ -r $plugged_since_file ]]; then
+    local cursor=""
+    if [[ -r $stay_cursor_file ]]; then
+      cursor=$(<"$stay_cursor_file")
+    else
+      cursor=$(<"$plugged_since_file")
+    fi
+    if [[ $cursor =~ ^[0-9]+$ ]] && (( now - cursor >= stay_threshold_seconds )); then
+      append_stay_days_since "$cursor" "$now" "$pct"
+    fi
+  elif [[ -n $restored_plugged_since ]]; then
+    printf '%s\n' "$restored_plugged_since" | atomic_write "$plugged_since_file"
+    printf '%s\n' "$now" | atomic_write "$stay_cursor_file"
+  else
+    printf '%s\n' "$now" | atomic_write "$plugged_since_file"
+    printf '%s\n' "$now" | atomic_write "$stay_cursor_file"
+  fi
+
+  if [[ $(read_mode) == "smart" ]]; then
+    sync_schedule
+    notify_shell
+  fi
+}
+
+record_stay_check() {
+  local now pct restored_plugged_since=""
+  now=$(now_epoch)
+  [[ $(read_ac_online) == "1" ]] || return 0
+  pct=$(read_battery_pct)
+
+  # Reconcile any pending unplug from a session that was plugged back in while
+  # suspended or powered off (where onOnBatteryChanged did not fire).
+  reconcile_pending_unplug "$now" "$pct"
+
+  if [[ -r $plugged_since_file ]]; then
+    local cursor=""
+    if [[ -r $stay_cursor_file ]]; then
+      cursor=$(<"$stay_cursor_file")
+    else
+      cursor=$(<"$plugged_since_file")
+    fi
+    if [[ $cursor =~ ^[0-9]+$ ]] && (( now - cursor >= stay_threshold_seconds )); then
+      append_stay_days_since "$cursor" "$now" "$pct"
+    fi
+  elif [[ -n $restored_plugged_since ]]; then
+    printf '%s\n' "$restored_plugged_since" | atomic_write "$plugged_since_file"
+    printf '%s\n' "$now" | atomic_write "$stay_cursor_file"
+  else
+    printf '%s\n' "$now" | atomic_write "$plugged_since_file"
+    printf '%s\n' "$now" | atomic_write "$stay_cursor_file"
+  fi
+}
+
+overstay_rearm() {
+  local expected_window=${1:-}
+  [[ $(read_mode) == "smart" ]] || return 0
+
+  local once_epoch="" once_reason="" once_window="" once_target="" once_start_pct=""
+  read_once_file || return 0
+  [[ $once_reason == "smart" ]] || return 0
+  if [[ -n $expected_window && -n $once_window && $once_window != "$expected_window" ]]; then
+    return 0
+  fi
+
+  mark_window_completed "${once_window:-$expected_window}"
+  if [[ ${OMARCHY_SMART_SKIP_LIMIT_APPLY:-0} != "1" ]]; then
+    omarchy-battery-limit rearm >/dev/null 2>&1 || true
+  else
+    rm -f "$once_file"
+  fi
+}
+
+record_charge_duration() {
+  local duration_s=${1:-0} start_pct=${2:-0} end_pct=${3:-0}
+  [[ $duration_s =~ ^[0-9]+$ && $start_pct =~ ^[0-9]+$ && $end_pct =~ ^[0-9]+$ ]] || return 0
+  if (( start_pct < 70 || start_pct > 85 || end_pct < 98 || duration_s < 600 || duration_s > 10800 )); then
+    return 0
+  fi
+
+  local mins=$(( (duration_s + 30) / 60 ))
+  local prev=$default_charge_minutes
+  if [[ -r $charge_rate_file ]]; then
+    local raw
+    raw=$(<"$charge_rate_file")
+    [[ $raw =~ ^[0-9]+$ ]] && prev=$raw
+  fi
+
+  local next
+  next=$(awk -v prev="$prev" -v cur="$mins" 'BEGIN {
+    val = int(prev * 0.7 + cur * 0.3 + 0.5)
+    if (val < 35) val = 35
+    if (val > 90) val = 90
+    print val
+  }')
+  printf '%s\n' "$next" | atomic_write "$charge_rate_file"
+}
+
+set_target() {
+  local key="daily" value=""
+  if (( $# == 1 )); then
+    value=$1
+  elif (( $# == 2 )); then
+    key=$(normalize_target_key "$1") || {
+      echo "Unknown schedule scope: $1 (use daily, weekdays, weekends, or mon..sun)" >&2
+      exit 2
+    }
+    value=$2
+  else
+    usage
+  fi
+
+  value=${value,,}
+  if [[ $value == "auto" ]]; then
+    if (( $# == 1 )); then
+      rm -f "$config_file"
+      echo "Cleared all manual smart charging targets (using automatic learning)."
+    elif [[ -r $config_file ]]; then
+      rewrite_target_config "$key" ""
+      echo "Cleared manual smart charging target for $key."
+    fi
+  elif [[ $value == "off" ]]; then
+    rewrite_target_config "$key" "off"
+    echo "Disabled smart top-up for $key (holding at charge limit)."
+  else
+    local hhmm
+    hhmm=$(validate_hhmm "$value") || {
+      echo "Invalid time: $value (expected HH:MM in 24-hour format, 'off', or 'auto')" >&2
+      exit 2
+    }
+    rewrite_target_config "$key" "$hhmm"
+    echo "Set smart charging target ($key) to $hhmm."
+  fi
+
+  sync_schedule
+  notify_shell
+}
+
+show_status() {
+  local shell_output=false
+  if [[ ${1:-} == "--shell" ]]; then
+    shell_output=true
+  elif (( $# > 0 )); then
+    usage
+  fi
+
+  local now mode computed
+  now=$(now_epoch)
+  mode=$(read_mode)
+  computed=$(compute_schedule_for_now "$now" "$mode")
+
+  local s_status="disabled" s_source="" s_target_epoch="" s_target_time="" s_start_epoch="" s_start_time="" s_window="" s_samples="0" s_required="$required_group_samples"
+  local k v
+  while IFS=$'\t' read -r k v; do
+    case "$k" in
+      status) s_status=$v ;;
+      source) s_source=$v ;;
+      target_epoch) s_target_epoch=$v ;;
+      target_time) s_target_time=$v ;;
+      start_epoch) s_start_epoch=$v ;;
+      start_time) s_start_time=$v ;;
+      window_id) s_window=$v ;;
+      samples) s_samples=$v ;;
+      required) s_required=$v ;;
+    esac
+  done <<<"$computed"
+
+  if [[ $shell_output == "true" ]]; then
+    printf 'mode\t%s\n' "$mode"
+    printf 'smart_status\t%s\n' "$s_status"
+    [[ -n $s_source ]] && printf 'smart_source\t%s\n' "$s_source"
+    [[ -n $s_target_time ]] && printf 'smart_target_time\t%s\n' "$s_target_time"
+    [[ -n $s_start_time ]] && printf 'smart_start_time\t%s\n' "$s_start_time"
+    [[ -n $s_target_epoch ]] && printf 'smart_target_epoch\t%s\n' "$s_target_epoch"
+    [[ -n $s_start_epoch ]] && printf 'smart_start_epoch\t%s\n' "$s_start_epoch"
+    [[ -n $s_window ]] && printf 'smart_window\t%s\n' "$s_window"
+    printf 'smart_samples\t%s\n' "$s_samples"
+    printf 'smart_required\t%s\n' "$s_required"
+    printf 'smart_lead_minutes\t%s\n' "$(read_lead_minutes)"
+  else
+    printf 'Mode: %s\n' "$mode"
+    printf 'Status: %s\n' "$s_status"
+    if [[ -n $s_target_time ]]; then
+      printf 'Target: %s (%s, starts %s)\n' "$s_target_time" "${s_source:-learned}" "${s_start_time:-unknown}"
+    elif [[ $s_status == "learning" ]]; then
+      printf 'Progress: %s/%s unplug days recorded\n' "$s_samples" "$s_required"
+    fi
+    printf 'Lead time: %sm\n' "$(read_lead_minutes)"
+  fi
+}
+
+show_history() {
+  if [[ -r $history_file ]]; then
+    printf '%-8s %-10s %-4s %-5s %8s %8s %6s\n' "EVENT" "DATE" "DAY" "TIME" "PLUGGED" "OFF_AC" "DRAIN"
+    awk -F'\t' '
+      BEGIN { split("Sun Mon Tue Wed Thu Fri Sat", days, " ") }
+      /^#/ || NF < 5 { next }
+      {
+        hh = int($5 / 60)
+        mm = $5 % 60
+        p_hr = sprintf("%.1fh", ($6 + 0) / 3600)
+        o_hr = sprintf("%.1fh", ($7 + 0) / 3600)
+        drain = ($8 + 0) - ($9 + 0)
+        if (drain < 0) drain = 0
+        printf "%-8s %-10s %-4s %02d:%02d %8s %8s %5d%%\n", $1, $3, days[$4 + 1], hh, mm, p_hr, o_hr, drain
+      }
+    ' "$history_file" | tail -n 30
+  else
+    echo "No smart charging history recorded yet."
+  fi
+
+  local now computed s_status="" s_source="" s_target_time="" s_start_time="" s_samples="0" s_required="$required_group_samples" k v
+  now=$(now_epoch)
+  computed=$(compute_schedule_for_now "$now" "smart")
+  while IFS=$'\t' read -r k v; do
+    case "$k" in
+      status) s_status=$v ;;
+      source) s_source=$v ;;
+      target_time) s_target_time=$v ;;
+      start_time) s_start_time=$v ;;
+      samples) s_samples=$v ;;
+      required) s_required=$v ;;
+    esac
+  done <<<"$computed"
+
+  printf '\nPrediction: %s' "$s_status"
+  if [[ -n $s_target_time ]]; then
+    printf ' (%s, 100%% by %s, starts %s)' "${s_source:-learned}" "$s_target_time" "${s_start_time:-unknown}"
+  elif [[ $s_status == "learning" ]]; then
+    printf ' (%s/%s unplug days)' "$s_samples" "$s_required"
+  fi
+  printf '\n'
+}
+
+action="${1:-status}"
+shift || true
+
+case "$action" in
+  status)
+    show_status "$@"
+    ;;
+  target)
+    set_target "$@"
+    ;;
+  history)
+    show_history
+    ;;
+  sync)
+    record_stay_check
+    sync_schedule
+    ;;
+  reset)
+    rm -f "$history_file" "$pending_file" "$completed_file" "$charge_rate_file" "$wake_handled_file" "$stay_cursor_file"
+    sync_schedule
+    notify_shell
+    echo "Cleared learned smart charging history."
+    ;;
+  record-unplug)
+    record_unplug
+    ;;
+  record-plug)
+    record_plug
+    ;;
+  record-charge-duration)
+    record_charge_duration "$@"
+    ;;
+  trigger-topup)
+    trigger_topup "${1:-}"
+    ;;
+  overstay-rearm)
+    overstay_rearm "${1:-}"
+    ;;
+  complete-window)
+    mark_window_completed "${1:-}"
+    ;;
+  disarm)
+    disarm_timers
+    ;;
+  *)
+    usage
+    ;;
+esac
