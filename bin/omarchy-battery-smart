@@ -28,6 +28,7 @@ completed_file="$state_dir/smart-last-completed"
 wake_handled_file="$state_dir/smart-last-wake-handled"
 wake_epoch_file="$wake_run_dir/battery-smart-wake.epoch"
 wake_triggered_file="$wake_run_dir/battery-smart-triggered"
+wake_sleeping_file="$wake_run_dir/battery-smart-sleeping"
 wake_woke_file="$wake_run_dir/battery-smart-woke-from-sleep"
 
 min_plugged_seconds=7200
@@ -64,6 +65,24 @@ notify_shell() {
   fi
 }
 
+wake_in_progress() {
+  if [[ -e $wake_sleeping_file ]]; then
+    return 0
+  fi
+  if [[ -r $wake_woke_file ]]; then
+    local woke_epoch now
+    woke_epoch=$(<"$wake_woke_file")
+    now=$(now_epoch)
+    if [[ $woke_epoch =~ ^[0-9]+$ ]] && (( now >= woke_epoch - 5 && now - woke_epoch <= 90 )); then
+      return 0
+    fi
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet omarchy-battery-smart-wake.service 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
 wake_state_present() {
   if [[ -e $wake_epoch_file || -e $wake_triggered_file || -e $wake_woke_file ]]; then
     return 0
@@ -76,6 +95,12 @@ wake_state_present() {
 
 clear_wake_timer() {
   if [[ ${OMARCHY_SMART_SKIP_TIMERS:-0} == "1" ]]; then
+    return 0
+  fi
+
+  # Defer clearing while the root RTC wake helper is actively lifting the cap
+  # or deciding whether to re-suspend a closed laptop.
+  if wake_in_progress; then
     return 0
   fi
 
@@ -219,16 +244,24 @@ trigger_topup() {
     return 0
   fi
 
+  if [[ ${OMARCHY_SMART_SKIP_LIMIT_APPLY:-0} != "1" ]]; then
+    if ! omarchy-battery-limit smart-lift >/dev/null 2>&1; then
+      local lift_retry_delay="${OMARCHY_SMART_LIFT_RETRY_DELAY:-2}"
+      if [[ $lift_retry_delay =~ ^[0-9]+$ ]] && (( lift_retry_delay > 0 )); then
+        sleep "$lift_retry_delay"
+      fi
+      if ! omarchy-battery-limit smart-lift >/dev/null 2>&1; then
+        return 1
+      fi
+    fi
+  fi
+
   local pct
   pct=$(read_battery_pct)
   [[ $started_epoch =~ ^[0-9]+$ ]] || started_epoch=$now
   mkdir -p "$state_dir"
   printf '%s\tsmart\t%s\t%s\t%s\n' "$started_epoch" "$window_id" "${s_target_epoch:-}" "$pct" | atomic_write "$once_file"
   write_schedule_state "topping_up" "$s_source" "${s_target_epoch:-}" "${s_target_time:-}" "${s_start_epoch:-$started_epoch}" "${s_start_time:-}" "$window_id" "$s_samples" "$s_required"
-
-  if [[ ${OMARCHY_SMART_SKIP_LIMIT_APPLY:-0} != "1" ]]; then
-    omarchy-battery-limit smart-lift >/dev/null 2>&1 || true
-  fi
 
   disarm_timers
 
@@ -420,10 +453,10 @@ sync_schedule() {
     trig_epoch=${trig_epoch%%$'\n'*}
     handled_epoch=$(read_last_wake_handled)
     if [[ $trig_epoch =~ ^[0-9]+$ && $trig_epoch != "$handled_epoch" ]]; then
-      mark_wake_handled "$trig_epoch"
-      clear_wake_timer
-
-      if [[ ! -f $once_file ]]; then
+      if [[ -f $once_file ]]; then
+        mark_wake_handled "$trig_epoch"
+        clear_wake_timer
+      else
         local w_window="" w_target="" k v
         if [[ -r $schedule_file ]]; then
           while IFS=$'\t' read -r k v; do
@@ -436,7 +469,10 @@ sync_schedule() {
 
         local completed
         completed=$(read_last_completed)
-        if [[ -z $w_window || $w_window != "$completed" ]]; then
+        if [[ -n $w_window && $w_window == "$completed" ]]; then
+          mark_wake_handled "$trig_epoch"
+          clear_wake_timer
+        else
           local deadline=$(( trig_epoch + 10800 ))
           if [[ $w_target =~ ^[0-9]+$ ]]; then
             deadline=$(( w_target + overstay_seconds ))
@@ -444,13 +480,33 @@ sync_schedule() {
           local pct
           pct=$(read_battery_pct)
           if [[ $ac_online != "1" ]] || (( now >= deadline )) || (( pct >= 100 )); then
+            # Mark handled before invoking rearm (which recursively calls sync)
+            # and roll back on failure so the next sync retries re-arming.
+            mark_wake_handled "$trig_epoch"
             mark_window_completed "$w_window"
             if [[ ${OMARCHY_SMART_SKIP_LIMIT_APPLY:-0} != "1" ]]; then
-              omarchy-battery-limit rearm >/dev/null 2>&1 || true
-              return 0
+              if omarchy-battery-limit rearm >/dev/null 2>&1; then
+                clear_wake_timer
+                return 0
+              fi
+              if [[ -n $handled_epoch ]]; then
+                mark_wake_handled "$handled_epoch"
+              else
+                rm -f "$wake_handled_file"
+              fi
+              if [[ -n $completed ]]; then
+                mark_window_completed "$completed"
+              else
+                rm -f "$completed_file"
+              fi
+              return 1
             fi
+            clear_wake_timer
           else
-            trigger_topup "$w_window" "$trig_epoch"
+            if trigger_topup "$w_window" "$trig_epoch"; then
+              mark_wake_handled "$trig_epoch"
+              clear_wake_timer
+            fi
             return 0
           fi
         fi
@@ -547,6 +603,18 @@ record_unplug() {
   pct=$(read_battery_pct)
   mode=$(read_mode)
 
+  # Flush any full 24h docked days strictly prior to the unplug window so
+  # multi-day docked runs on always-awake laptops still feed the docked ratio.
+  local stay_cursor=""
+  if [[ -r $stay_cursor_file ]]; then
+    stay_cursor=$(<"$stay_cursor_file")
+  elif [[ -r $plugged_since_file ]]; then
+    stay_cursor=$(<"$plugged_since_file")
+  fi
+  if [[ $stay_cursor =~ ^[0-9]+$ ]] && (( now - stay_cursor >= 2 * stay_threshold_seconds )); then
+    append_stay_days_since "$stay_cursor" "$(( now - stay_threshold_seconds ))" "$pct"
+  fi
+
   if [[ -r $plugged_since_file ]]; then
     plugged_since=$(<"$plugged_since_file")
     if [[ $plugged_since =~ ^[0-9]+$ ]] && (( now > plugged_since )); then
@@ -619,11 +687,9 @@ append_stay_days_since() {
   printf '%s\n' "$prev" | atomic_write "$stay_cursor_file"
 }
 
-record_plug() {
-  local now pct restored_plugged_since=""
-  now=$(now_epoch)
-  pct=$(read_battery_pct)
-
+reconcile_pending_unplug() {
+  local now=$1 pct=$2
+  restored_plugged_since=""
   if [[ -r $pending_file ]]; then
     local u_epoch="" u_date="" u_dow="" u_mod="" u_plugged="" u_start_pct=""
     IFS=$'\t' read -r u_epoch u_date u_dow u_mod u_plugged u_start_pct <"$pending_file" || true
@@ -644,6 +710,14 @@ record_plug() {
       fi
     fi
   fi
+}
+
+record_plug() {
+  local now pct restored_plugged_since=""
+  now=$(now_epoch)
+  pct=$(read_battery_pct)
+
+  reconcile_pending_unplug "$now" "$pct"
 
   if [[ -r $plugged_since_file ]]; then
     local cursor=""
@@ -670,10 +744,14 @@ record_plug() {
 }
 
 record_stay_check() {
-  local now pct
+  local now pct restored_plugged_since=""
   now=$(now_epoch)
   [[ $(read_ac_online) == "1" ]] || return 0
   pct=$(read_battery_pct)
+
+  # Reconcile any pending unplug from a session that was plugged back in while
+  # suspended or powered off (where onOnBatteryChanged did not fire).
+  reconcile_pending_unplug "$now" "$pct"
 
   if [[ -r $plugged_since_file ]]; then
     local cursor=""
@@ -685,6 +763,9 @@ record_stay_check() {
     if [[ $cursor =~ ^[0-9]+$ ]] && (( now - cursor >= stay_threshold_seconds )); then
       append_stay_days_since "$cursor" "$now" "$pct"
     fi
+  elif [[ -n $restored_plugged_since ]]; then
+    printf '%s\n' "$restored_plugged_since" | atomic_write "$plugged_since_file"
+    printf '%s\n' "$now" | atomic_write "$stay_cursor_file"
   else
     printf '%s\n' "$now" | atomic_write "$plugged_since_file"
     printf '%s\n' "$now" | atomic_write "$stay_cursor_file"

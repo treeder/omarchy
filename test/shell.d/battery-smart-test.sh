@@ -546,4 +546,77 @@ if env "${wake_env[@]}" /bin/bash -p "$ROOT/bin/omarchy-battery-smart-wake" arm 
   fail "arm fails when systemd-run fails"
 fi
 [[ ! -e $c9/run/battery-smart-wake.epoch ]] || fail "failed arm does not leave stale battery-smart-wake.epoch"
+
+# Closed laptop woken by RTC timer while unplugged (e.g. in a bag) re-suspends immediately.
+: >"$c9/wake.log"
+printf '0\n' >"$c9/power/ACAD/online"
+printf 'state:      closed\n' >"$c9/lid.state"
+printf '%s\n' "$(( wake_now + 3605 ))" >"$c9/run/battery-smart-woke-from-sleep"
+env "${wake_env[@]}" OMARCHY_SMART_NOW="$(( wake_now + 3610 ))" \
+  /bin/bash -p "$ROOT/bin/omarchy-battery-smart-wake" trigger
+grep -Fx 'systemctl:suspend' "$c9/wake.log" >/dev/null || fail "closed RTC wake on battery immediately re-suspends"
+
+# clear preserves fresh woke_file / epoch_file while an RTC wake is actively in progress.
+printf '%s\n' "$(( wake_now + 3600 ))" >"$c9/run/battery-smart-wake.epoch"
+printf '%s\n' "$(( wake_now + 3605 ))" >"$c9/run/battery-smart-woke-from-sleep"
+env "${wake_env[@]}" OMARCHY_SMART_NOW="$(( wake_now + 3610 ))" \
+  /bin/bash -p "$ROOT/bin/omarchy-battery-smart-wake" clear
+[[ -r $c9/run/battery-smart-woke-from-sleep && -r $c9/run/battery-smart-wake.epoch ]] || fail "clear preserves active RTC wake markers"
+
+# Pending unplug plugged back in while powered off is committed on sync (record_stay_check).
+c13=$(make_case_dir pass2-regressions)
+printf 'smart\n' >"$c13/state/mode"
+printf 'daily=08:00\n' >"$c13/config/battery-smart.conf"
+t_base=$(date -d '2026-12-01 08:00:00' +%s)
+run_smart "$c13" "$t_base" record-plug
+printf '0\n' >"$c13/power/ACAD/online"
+run_smart "$c13" "$(( t_base + 10800 ))" record-unplug
+printf '1\n' >"$c13/power/ACAD/online"
+printf '65\n' >"$c13/power/BAT1/capacity"
+run_smart "$c13" "$(( t_base + 14400 ))" sync
+grep -q '^unplug'$'\t' "$c13/state/smart-history.tsv" || fail "sync commits pending unplug after offline plug-in"
+
+# Unplugging after 3+ continuous docked days flushes intermediate stay rows before unplugging.
+rm -f "$c13/state/smart-history.tsv" "$c13/state/smart-plugged-since" "$c13/state/smart-stay-cursor" "$c13/state/smart-pending-unplug"
+run_smart "$c13" "$t_base" record-plug
+printf '0\n' >"$c13/power/ACAD/online"
+run_smart "$c13" "$(( t_base + 3 * 86400 + 3600 ))" record-unplug
+stay_rows=$(grep -c '^stay'$'\t' "$c13/state/smart-history.tsv" || true)
+(( stay_rows == 2 )) || fail "record_unplug flushes 2 intermediate 24h stay rows after 3d+ docked" "got $stay_rows"
+
+# Failed smart-lift does not write top-up-once or topping_up state; failed wake rearm preserves marker.
+cat >"$c13/bin/omarchy-battery-limit" <<'STUB'
+#!/bin/bash
+exit 1
+STUB
+chmod +x "$c13/bin/omarchy-battery-limit"
+printf '1\n' >"$c13/power/ACAD/online"
+rm -f "$c13/state/top-up-once" "$c13/state/smart-last-wake-handled" "$c13/state/smart-last-completed"
+OMARCHY_BATTERY_STATE_DIR="$c13/state" \
+OMARCHY_BATTERY_CONFIG_FILE="$c13/config/battery-smart.conf" \
+OMARCHY_POWER_SUPPLY_PATH="$c13/power" \
+OMARCHY_SMART_WAKE_RUN_DIR="$c13/run" \
+OMARCHY_SMART_NOW="$(date -d '2026-12-05 07:30:00' +%s)" \
+OMARCHY_SMART_SKIP_TIMERS=1 \
+OMARCHY_SMART_SKIP_SHELL=1 \
+OMARCHY_SMART_SKIP_LIMIT_APPLY=0 \
+OMARCHY_SMART_LIFT_RETRY_DELAY=0 \
+PATH="$c13/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-battery-smart" sync || true
+[[ ! -f $c13/state/top-up-once ]] || fail "failed smart-lift does not create top-up-once"
+
+printf '%s\n' "$(date -d '2026-12-05 07:00:00' +%s)" >"$c13/run/battery-smart-triggered"
+printf '100\n' >"$c13/power/BAT1/capacity"
+OMARCHY_BATTERY_STATE_DIR="$c13/state" \
+OMARCHY_BATTERY_CONFIG_FILE="$c13/config/battery-smart.conf" \
+OMARCHY_POWER_SUPPLY_PATH="$c13/power" \
+OMARCHY_SMART_WAKE_RUN_DIR="$c13/run" \
+OMARCHY_SMART_NOW="$(date -d '2026-12-05 10:30:00' +%s)" \
+OMARCHY_SMART_SKIP_TIMERS=1 \
+OMARCHY_SMART_SKIP_SHELL=1 \
+OMARCHY_SMART_SKIP_LIMIT_APPLY=0 \
+PATH="$c13/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-battery-smart" sync || true
+[[ ! -f $c13/state/smart-last-wake-handled ]] || fail "failed wake rearm rolls back smart-last-wake-handled"
+[[ -r $c13/run/battery-smart-triggered ]] || fail "failed wake rearm keeps battery-smart-triggered for retry"
 pass "wake-unplug rearm, literal-tab parsing, offline sync, multi-day resync, stay cursor, and guards work"

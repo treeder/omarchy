@@ -444,7 +444,7 @@ append_history_row() {
   tmp=$(mktemp "$state_dir/.tmp.XXXXXX")
   local cutoff=$(( epoch - 90 * 86400 ))
   if ! {
-    printf '# event\tutc_epoch\tlocal_date\tdow\tminute_of_day\tplugg_s\toff_ac_s\tstart_pct\tend_pct\n'
+    printf '# event\tutc_epoch\tlocal_date\tdow\tminute_of_day\tplugged_s\toff_ac_s\tstart_pct\tend_pct\n'
     if [[ -r $history_file ]]; then
       awk -F'\t' -v cutoff="$cutoff" '
         /^#/ { next }

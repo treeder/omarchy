@@ -49,6 +49,7 @@ cleanup_staged() {
     staged=""
   fi
 }
+omarchy_security_install_signal_exit_traps
 trap cleanup_staged EXIT
 
 now_epoch() {
@@ -141,6 +142,58 @@ lift_charge_thresholds() {
   (( lifted > 0 ))
 }
 
+wake_is_in_progress() {
+  if [[ -e $sleeping_file ]]; then
+    return 0
+  fi
+  if [[ -r $woke_file ]]; then
+    local woke_epoch now
+    woke_epoch=$(<"$woke_file")
+    now=$(now_epoch)
+    if [[ $woke_epoch =~ ^[0-9]+$ ]] && (( now >= woke_epoch - 5 && now - woke_epoch <= 90 )); then
+      return 0
+    fi
+  fi
+  if systemctl is-active --quiet "${unit_name}.service" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+maybe_resuspend_closed_rtc_wake() {
+  local delay_s=$1 require_ac=$2
+
+  # Wait briefly if the system-sleep post hook is still running on resume
+  # before removing epoch_file, which the post hook needs to write woke_file.
+  if [[ -e $sleeping_file && ! -r $woke_file ]]; then
+    local waited=0
+    while [[ -e $sleeping_file && ! -r $woke_file ]] && (( waited < 10 )); do
+      sleep 0.2
+      waited=$(( waited + 1 ))
+    done
+  fi
+  rm -f "$epoch_file"
+
+  # If the laptop woke purely from suspend for this RTC timer while the lid
+  # is closed, return to sleep (without ignoring user inhibitors).
+  if [[ -r $woke_file ]]; then
+    local now woke_epoch
+    now=$(now_epoch)
+    woke_epoch=$(<"$woke_file")
+    rm -f "$woke_file"
+    if [[ $woke_epoch =~ ^[0-9]+$ ]] && (( now >= woke_epoch - 5 && now - woke_epoch <= 90 )); then
+      if lid_is_closed; then
+        if (( delay_s > 0 )); then
+          sleep "$delay_s"
+        fi
+        if lid_is_closed && { [[ $require_ac != "true" ]] || ac_is_online; }; then
+          systemctl suspend >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+  fi
+}
+
 action="${1:-}"
 case "$action" in
   arm)
@@ -172,6 +225,10 @@ case "$action" in
     ;;
   clear)
     (( $# == 1 )) || usage
+    if wake_is_in_progress; then
+      rm -f "$triggered_file"
+      exit 0
+    fi
     systemctl stop "${unit_name}.timer" >/dev/null 2>&1 || true
     systemctl reset-failed "${unit_name}.timer" "${unit_name}.service" >/dev/null 2>&1 || true
     rm -f "$epoch_file" "$triggered_file" "$woke_file"
@@ -181,7 +238,7 @@ case "$action" in
     now=$(now_epoch)
 
     if ! ac_is_online; then
-      rm -f "$epoch_file" "$woke_file"
+      maybe_resuspend_closed_rtc_wake 0 false
       exit 0
     fi
 
@@ -196,36 +253,7 @@ case "$action" in
     fi
 
     atomic_write_root "$triggered_file" "$now"
-
-    # Wait briefly if the system-sleep post hook is still running on resume
-    # before removing epoch_file, which the post hook needs to write woke_file.
-    if [[ -e $sleeping_file && ! -r $woke_file ]]; then
-      waited=0
-      while [[ -e $sleeping_file && ! -r $woke_file ]] && (( waited < 10 )); do
-        sleep 0.2
-        waited=$(( waited + 1 ))
-      done
-    fi
-    rm -f "$epoch_file"
-
-    # If the laptop woke purely from suspend for this RTC timer while the lid
-    # is closed, give the embedded controller a few seconds to latch the
-    # threshold lift and return to sleep (without ignoring user inhibitors).
-    if [[ -r $woke_file ]]; then
-      now=$(now_epoch)
-      woke_epoch=$(<"$woke_file")
-      rm -f "$woke_file"
-      if [[ $woke_epoch =~ ^[0-9]+$ ]] && (( now >= woke_epoch - 5 && now - woke_epoch <= 90 )); then
-        if lid_is_closed; then
-          if (( resuspend_delay > 0 )); then
-            sleep "$resuspend_delay"
-          fi
-          if ac_is_online && lid_is_closed; then
-            systemctl suspend >/dev/null 2>&1 || true
-          fi
-        fi
-      fi
-    fi
+    maybe_resuspend_closed_rtc_wake "$resuspend_delay" true
     ;;
   *)
     usage
