@@ -380,7 +380,7 @@ mkdir -p "$hwdb_dir/smart-cfg"
 printf 'daily=08:00\n' >"$hwdb_dir/smart-cfg/battery-smart.conf"
 in_window_now=$(TZ=UTC date -d "2026-12-01 07:30:00" +%s)
 printf '%s\tsmart\t2026-12-01T08:00\t%s\t80\n' "$(( in_window_now - 600 ))" "$(( in_window_now + 1800 ))" >"$hwdb_dir/limit-state/top-up-once"
-printf 'false\n' >"$hwdb_dir/upower-limit-enabled"
+printf 'false\n' >"$hwdb_dir/upower-enabled"
 TZ=UTC env "${limit_env[@]}" \
   PATH="$hwdb_dir/bin:$ROOT/bin:$PATH" \
   OMARCHY_BATTERY_CONFIG_FILE="$hwdb_dir/smart-cfg/battery-smart.conf" \

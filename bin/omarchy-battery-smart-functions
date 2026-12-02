@@ -37,6 +37,27 @@ read_mode() {
   fi
 }
 
+# Parse once_file on literal tabs without collapsing empty fields (Bash treats
+# \t as IFS whitespace, so `IFS=$'\t' read` would shift fields left on \t\t).
+read_once_file() {
+  once_epoch="" once_reason="" once_window="" once_target="" once_start_pct=""
+  [[ -r $once_file ]] || return 1
+  local line="" rest
+  IFS= read -r line <"$once_file" || [[ -n $line ]] || return 1
+  rest=$line
+  once_epoch=${rest%%$'\t'*}
+  if [[ $rest == *$'\t'* ]]; then rest=${rest#*$'\t'}; else rest=""; fi
+  once_reason=${rest%%$'\t'*}
+  if [[ $rest == *$'\t'* ]]; then rest=${rest#*$'\t'}; else rest=""; fi
+  once_window=${rest%%$'\t'*}
+  if [[ $rest == *$'\t'* ]]; then rest=${rest#*$'\t'}; else rest=""; fi
+  once_target=${rest%%$'\t'*}
+  if [[ $rest == *$'\t'* ]]; then rest=${rest#*$'\t'}; else rest=""; fi
+  once_start_pct=${rest%%$'\t'*}
+  [[ -n $once_reason ]] || once_reason="manual"
+  return 0
+}
+
 read_ac_online() {
   local supply online
   for supply in "$power_supply_path"/*; do

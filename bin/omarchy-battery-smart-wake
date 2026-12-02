@@ -157,9 +157,6 @@ case "$action" in
       exit 2
     fi
 
-    atomic_write_root "$epoch_file" "$target_epoch"
-    rm -f "$triggered_file" "$woke_file"
-
     systemd-run --system \
       --unit="$unit_name" \
       --description="Omarchy smart battery charge wake" \
@@ -169,6 +166,9 @@ case "$action" in
       --timer-property=Persistent=false \
       --replace --quiet \
       /usr/bin/omarchy-battery-smart-wake trigger
+
+    atomic_write_root "$epoch_file" "$target_epoch"
+    rm -f "$triggered_file" "$woke_file"
     ;;
   clear)
     (( $# == 1 )) || usage
@@ -196,9 +196,9 @@ case "$action" in
     fi
 
     atomic_write_root "$triggered_file" "$now"
-    rm -f "$epoch_file"
 
-    # Wait briefly if the system-sleep post hook is still running on resume.
+    # Wait briefly if the system-sleep post hook is still running on resume
+    # before removing epoch_file, which the post hook needs to write woke_file.
     if [[ -e $sleeping_file && ! -r $woke_file ]]; then
       waited=0
       while [[ -e $sleeping_file && ! -r $woke_file ]] && (( waited < 10 )); do
@@ -206,11 +206,13 @@ case "$action" in
         waited=$(( waited + 1 ))
       done
     fi
+    rm -f "$epoch_file"
 
     # If the laptop woke purely from suspend for this RTC timer while the lid
     # is closed, give the embedded controller a few seconds to latch the
     # threshold lift and return to sleep (without ignoring user inhibitors).
     if [[ -r $woke_file ]]; then
+      now=$(now_epoch)
       woke_epoch=$(<"$woke_file")
       rm -f "$woke_file"
       if [[ $woke_epoch =~ ^[0-9]+$ ]] && (( now >= woke_epoch - 5 && now - woke_epoch <= 90 )); then

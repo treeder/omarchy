@@ -64,11 +64,25 @@ write_saved_mode() {
   printf '%s\n' "$1" >"$mode_file"
 }
 
+read_once_fields() {
+  once_epoch="" once_reason="" once_window=""
+  [[ -r $once_file ]] || return 1
+  local line="" rest
+  IFS= read -r line <"$once_file" || [[ -n $line ]] || return 1
+  rest=$line
+  once_epoch=${rest%%$'\t'*}
+  if [[ $rest == *$'\t'* ]]; then rest=${rest#*$'\t'}; else rest=""; fi
+  once_reason=${rest%%$'\t'*}
+  if [[ $rest == *$'\t'* ]]; then rest=${rest#*$'\t'}; else rest=""; fi
+  once_window=${rest%%$'\t'*}
+  [[ -n $once_reason ]] || once_reason="manual"
+  return 0
+}
+
 read_once_reason() {
-  if [[ -r $once_file ]]; then
-    local _epoch reason=""
-    IFS=$'\t' read -r _epoch reason _ <"$once_file" || true
-    printf '%s\n' "${reason:-manual}"
+  local once_epoch="" once_reason="" once_window=""
+  if read_once_fields; then
+    printf '%s\n' "$once_reason"
   fi
 }
 
@@ -175,13 +189,12 @@ case "$action" in
     notify_shell
     ;;
   smart)
-    if [[ -r $once_file ]]; then
-      IFS=$'\t' read -r _ once_reason once_window _ <"$once_file" || true
-      if [[ $once_reason == "smart" && -n ${once_window:-} ]]; then
+    apply_threshold true
+    if read_once_fields; then
+      if [[ $once_reason == "smart" && -n $once_window ]]; then
         smart_cmd complete-window "$once_window"
       fi
     fi
-    apply_threshold true
     write_saved_mode "smart"
     rm -f "$once_file"
     smart_cmd sync
@@ -196,10 +209,10 @@ case "$action" in
     ;;
   once)
     prev_mode=$(read_saved_mode)
+    apply_threshold false
     if [[ $prev_mode != "smart" ]]; then
       write_saved_mode "on"
     fi
-    apply_threshold false
     mkdir -p "$state_dir"
     printf '%s\tmanual\n' "$(date +%s)" >"$once_file"
     smart_cmd disarm
@@ -207,13 +220,12 @@ case "$action" in
     ;;
   rearm)
     prev_mode=$(read_saved_mode)
-    if [[ -r $once_file ]]; then
-      IFS=$'\t' read -r _ once_reason once_window _ <"$once_file" || true
-      if [[ $once_reason == "smart" && -n ${once_window:-} ]]; then
+    apply_threshold true
+    if read_once_fields; then
+      if [[ $once_reason == "smart" && -n $once_window ]]; then
         smart_cmd complete-window "$once_window"
       fi
     fi
-    apply_threshold true
     rm -f "$once_file"
     if [[ $prev_mode == "smart" ]]; then
       smart_cmd sync

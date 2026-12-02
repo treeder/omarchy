@@ -430,3 +430,120 @@ dst_now=$(TZ="America/Los_Angeles" date -d "2026-03-08 00:30:00" +%s)
 dst_out=$(TZ="America/Los_Angeles" run_smart "$c11" "$dst_now" status --shell)
 grep -Fx $'smart_status\tscheduled' <<<"$dst_out" >/dev/null || fail "DST spring-forward gap resolves without crashing" "$dst_out"
 pass "per-day docked guard, read-only status without sudo, and DST spring-forward work"
+
+# --- 12. Review regressions: wake-unplug rearm, literal tabs, offline sync, multi-day resync, stay cursor, guards ---
+c12=$(make_case_dir review-regressions)
+printf 'smart\n' >"$c12/state/mode"
+printf 'weekdays=08:00\nweekends=off\n' >"$c12/config/battery-smart.conf"
+cat >"$c12/bin/omarchy-battery-limit" <<STUB
+#!/bin/bash
+printf 'limit:%s\n' "\$*" >>"$c12/limit.log"
+if [[ \$1 == "rearm" ]]; then
+  rm -f "$c12/state/top-up-once"
+fi
+STUB
+cat >"$c12/bin/systemd-run" <<STUB
+#!/bin/bash
+printf 'systemd-run:%s\n' "\$*" >>"$c12/timer.log"
+exit 0
+STUB
+chmod +x "$c12/bin/omarchy-battery-limit" "$c12/bin/systemd-run"
+
+# Unplugging after an overnight RTC wake (before sync) must re-arm the hardware cap.
+run_smart "$c12" "$(date -d '2026-12-01 01:00:00' +%s)" sync
+printf '%s\n' "$(date -d '2026-12-01 07:00:00' +%s)" >"$c12/run/battery-smart-triggered"
+printf '0\n' >"$c12/power/ACAD/online"
+OMARCHY_BATTERY_STATE_DIR="$c12/state" \
+OMARCHY_BATTERY_CONFIG_FILE="$c12/config/battery-smart.conf" \
+OMARCHY_POWER_SUPPLY_PATH="$c12/power" \
+OMARCHY_SMART_WAKE_RUN_DIR="$c12/run" \
+OMARCHY_SMART_NOW="$(date -d '2026-12-01 08:00:00' +%s)" \
+OMARCHY_SMART_SKIP_TIMERS=1 \
+OMARCHY_SMART_SKIP_SHELL=1 \
+OMARCHY_SMART_SKIP_LIMIT_APPLY=0 \
+PATH="$c12/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-battery-smart" record-unplug
+grep -Fx 'limit:rearm' "$c12/limit.log" >/dev/null || fail "unplugging after RTC wake re-arms hardware cap"
+
+# Empty-tab fields in top-up-once must not shift start_pct into o_target and prematurely rearm.
+: >"$c12/limit.log"
+printf '1\n' >"$c12/power/ACAD/online"
+printf '85\n' >"$c12/power/BAT1/capacity"
+t_tab=$(date -d '2026-12-02 07:10:00' +%s)
+printf '%s\tsmart\t\t\t80\n' "$t_tab" >"$c12/state/top-up-once"
+run_smart "$c12" "$(( t_tab + 60 ))" sync
+[[ -f $c12/state/top-up-once ]] || fail "empty window/target tabs in top-up-once do not trigger premature overstay"
+
+# Offline sync with active smart top-up-once must re-arm.
+printf '0\n' >"$c12/power/ACAD/online"
+OMARCHY_BATTERY_STATE_DIR="$c12/state" \
+OMARCHY_BATTERY_CONFIG_FILE="$c12/config/battery-smart.conf" \
+OMARCHY_POWER_SUPPLY_PATH="$c12/power" \
+OMARCHY_SMART_WAKE_RUN_DIR="$c12/run" \
+OMARCHY_SMART_NOW="$(( t_tab + 120 ))" \
+OMARCHY_SMART_SKIP_TIMERS=1 \
+OMARCHY_SMART_SKIP_SHELL=1 \
+OMARCHY_SMART_SKIP_LIMIT_APPLY=0 \
+PATH="$c12/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-battery-smart" sync
+grep -Fx 'limit:rearm' "$c12/limit.log" >/dev/null || fail "offline sync with active smart top-up-once re-arms cap"
+
+# Friday 09:00 with weekends=off must still schedule a resync user timer for Monday.
+: >"$c12/timer.log"
+printf '1\n' >"$c12/power/ACAD/online"
+rm -f "$c12/state/top-up-once"
+OMARCHY_BATTERY_STATE_DIR="$c12/state" \
+OMARCHY_BATTERY_CONFIG_FILE="$c12/config/battery-smart.conf" \
+OMARCHY_POWER_SUPPLY_PATH="$c12/power" \
+OMARCHY_SMART_WAKE_RUN_DIR="$c12/run" \
+OMARCHY_SMART_NOW="$(date -d '2026-12-04 09:00:00' +%s)" \
+OMARCHY_SMART_SKIP_TIMERS=0 \
+OMARCHY_SMART_SKIP_SHELL=1 \
+OMARCHY_SMART_SKIP_LIMIT_APPLY=1 \
+PATH="$c12/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-battery-smart" sync
+grep -q 'omarchy-battery-smart-topup' "$c12/timer.log" || fail "multi-day weekend off arms resync timer for Monday"
+
+# overstay-rearm must not re-enable charge limit when mode was switched to off.
+: >"$c12/limit.log"
+printf 'off\n' >"$c12/state/mode"
+printf '%s\tsmart\t2026-12-04T08:00\t%s\t80\n' "$t_tab" "$(( t_tab + 3600 ))" >"$c12/state/top-up-once"
+OMARCHY_BATTERY_STATE_DIR="$c12/state" \
+OMARCHY_BATTERY_CONFIG_FILE="$c12/config/battery-smart.conf" \
+OMARCHY_POWER_SUPPLY_PATH="$c12/power" \
+OMARCHY_SMART_WAKE_RUN_DIR="$c12/run" \
+OMARCHY_SMART_NOW="$(( t_tab + 12000 ))" \
+OMARCHY_SMART_SKIP_TIMERS=1 \
+OMARCHY_SMART_SKIP_SHELL=1 \
+OMARCHY_SMART_SKIP_LIMIT_APPLY=0 \
+PATH="$c12/bin:$ROOT/bin:$PATH" \
+  "$ROOT/bin/omarchy-battery-smart" overstay-rearm "2026-12-04T08:00"
+[[ ! -s $c12/limit.log ]] || fail "overstay-rearm ignores stale timer when mode is off"
+
+# Stay check keeps plugged_since_file intact so unplugging 30m after 25h stay still records pending unplug.
+printf 'smart\n' >"$c12/state/mode"
+rm -f "$c12/state/top-up-once" "$c12/state/smart-plugged-since" "$c12/state/smart-stay-cursor" "$c12/state/smart-pending-unplug"
+t_plug=$(date -d '2026-12-01 08:00:00' +%s)
+run_smart "$c12" "$t_plug" record-plug
+run_smart "$c12" "$(( t_plug + 90000 ))" sync
+printf '0\n' >"$c12/power/ACAD/online"
+run_smart "$c12" "$(( t_plug + 91800 ))" record-unplug
+[[ -r $c12/state/smart-pending-unplug ]] || fail "stay check preserves plugged_since so unplugging 30m later records pending unplug"
+
+# record-charge-duration ignores deep charges starting below 70%.
+rm -f "$c12/state/smart-charge-rate"
+run_smart "$c12" "$t_plug" record-charge-duration 7200 20 100
+[[ ! -e $c12/state/smart-charge-rate ]] || fail "record-charge-duration ignores charges starting below 70%"
+
+# omarchy-battery-smart-wake arm does not write epoch_file if systemd-run fails.
+rm -f "$c9/run/battery-smart-wake.epoch"
+cat >"$c9/bin/systemd-run" <<'STUB'
+#!/bin/bash
+exit 1
+STUB
+chmod +x "$c9/bin/systemd-run"
+if env "${wake_env[@]}" /bin/bash -p "$ROOT/bin/omarchy-battery-smart-wake" arm "$(( wake_now + 3600 ))" >/dev/null 2>&1; then
+  fail "arm fails when systemd-run fails"
+fi
+[[ ! -e $c9/run/battery-smart-wake.epoch ]] || fail "failed arm does not leave stale battery-smart-wake.epoch"
+pass "wake-unplug rearm, literal-tab parsing, offline sync, multi-day resync, stay cursor, and guards work"
